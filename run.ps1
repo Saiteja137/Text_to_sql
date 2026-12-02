@@ -92,7 +92,7 @@ try {
     $config = Invoke-RestMethod -Uri "http://127.0.0.1:8000/api/config"
     Write-Host "FastAPI:  http://127.0.0.1:8000/docs (healthy)" -ForegroundColor Green
     Write-Host "Frontend: http://127.0.0.1:5173 (HTTP 200)" -ForegroundColor Green
-    Write-Host "Approval required: $($config.approval_required)"
+    Write-Host "Query cache enabled: $($config.cache_enabled)"
     Write-Host "Service logs will appear in this PowerShell window." -ForegroundColor Cyan
     Write-Host "Press Ctrl+C to stop both services." -ForegroundColor Cyan
 

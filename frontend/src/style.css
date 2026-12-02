@@ -38,7 +38,7 @@ button span{font-size:16px;margin-left:12px}
 .timeline li{display:flex;gap:11px;padding:0 0 15px;position:relative}
 .timeline li:not(:last-child):before{content:"";position:absolute;left:11px;top:24px;bottom:0;width:1px;background:#e6eaf1}
 .timeline-icon{z-index:1;flex:0 0 23px;height:23px;border:1px solid #dfe5ef;border-radius:50%;display:grid;place-items:center;font-size:11px;color:#75839a;background:#fff}
-.timeline li.completed .timeline-icon,.timeline li.awaiting_approval .timeline-icon,.timeline li.approved .timeline-icon{background:#e8f6ef;color:#22875a;border-color:#ccebd9}
+.timeline li.completed .timeline-icon{background:#e8f6ef;color:#22875a;border-color:#ccebd9}
 .timeline li.running .timeline-icon{background:#eef2fc;color:#4e6aab;border-color:#cdd8f2}
 .timeline li.failed .timeline-icon{background:#fff0ee;color:#b7453d;border-color:#f3d1cd}
 .event-title{font-size:12px;font-weight:650;color:#35445d}

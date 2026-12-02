@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import sqlite3
 from pathlib import Path
+import time
 from typing import Any
 from urllib.parse import quote
 
@@ -177,3 +178,35 @@ def json_safe(value: Any) -> Any:
     if isinstance(value, bytes):
         return value.hex()
     return value
+
+
+def execute_read_only(
+    database_path: Path,
+    sql: str,
+    query_timeout_seconds: float,
+    max_result_rows: int,
+) -> dict[str, Any]:
+    """Validate and execute a query through a strictly read-only connection."""
+    from .sql_safety import apply_read_only_authorizer, validate_read_only_sql
+
+    validate_read_only_sql(sql, database_path, query_timeout_seconds)
+    connection = connect_readonly(database_path, query_timeout_seconds)
+    deadline = time.monotonic() + query_timeout_seconds
+    try:
+        connection.set_progress_handler(
+            lambda: int(time.monotonic() >= deadline),
+            1000,
+        )
+        apply_read_only_authorizer(connection)
+        cursor = connection.execute(sql)
+        columns = [description[0] for description in (cursor.description or [])]
+        rows: list[list[Any]] = []
+        truncated = False
+        for row in cursor.fetchmany(max_result_rows + 1):
+            if len(rows) == max_result_rows:
+                truncated = True
+                break
+            rows.append([json_safe(value) for value in row])
+        return {"columns": columns, "rows": rows, "truncated": truncated}
+    finally:
+        connection.close()

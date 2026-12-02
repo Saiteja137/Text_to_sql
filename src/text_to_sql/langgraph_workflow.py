@@ -11,7 +11,7 @@ from langgraph.graph import END, StateGraph
 from .database import get_schema
 from .openai_client import OpenAIClient, OpenAIClientError
 from .sql_safety import SqlValidationError, validate_read_only_sql
-from .tracking import TrackingAgent
+from .tracking import TrackingAgent, cache_sql, get_cached_sql
 
 
 class WorkflowState(TypedDict):
@@ -26,6 +26,7 @@ class WorkflowState(TypedDict):
     relevant: bool
     evaluation_reason: str
     exhausted: bool
+    cache_hit: bool
 
 
 class GenerationError(RuntimeError):
@@ -43,6 +44,9 @@ def run_sql_workflow(
     query_timeout_seconds: float,
     client: OpenAIClient,
     tracker: TrackingAgent,
+    cache_store_path: Path | None = None,
+    cache_model: str = "",
+    cache_ttl_seconds: int = 0,
 ) -> tuple[str, int, str]:
     path = database_path
 
@@ -71,6 +75,28 @@ def run_sql_workflow(
 
     def generate(state: WorkflowState) -> dict[str, object]:
         attempt = state["attempts"] + 1
+        if attempt == 1 and cache_store_path is not None and cache_ttl_seconds > 0:
+            cached_sql = get_cached_sql(
+                cache_store_path, state["question"], state["schema"], cache_model
+            )
+            if cached_sql is not None:
+                tracker.record(
+                    "cache",
+                    "completed",
+                    "Reused validated SQL from the query cache.",
+                    attempt=attempt,
+                    metadata={"sql": cached_sql, "cache_hit": True},
+                )
+                return {
+                    "sql": cached_sql,
+                    "attempts": attempt,
+                    "relevant": True,
+                    "evaluation_reason": "Validated SQL loaded from cache.",
+                    "feedback": "",
+                    "validation_error": "",
+                    "cache_hit": True,
+                }
+            tracker.record("cache", "completed", "No cached SQL matched this question and schema.")
         logger.info(
             "Starting combined SQL generation and relevance check attempt=%s", attempt
         )
@@ -128,6 +154,7 @@ def run_sql_workflow(
             "evaluation_reason": generated.reason,
             "feedback": "" if generated.relevant else generated.reason,
             "validation_error": "",
+            "cache_hit": False,
         }
 
     def validate(state: WorkflowState) -> dict[str, str]:
@@ -169,6 +196,19 @@ def run_sql_workflow(
         return {"exhausted": exhausted}
 
     def finish(state: WorkflowState) -> dict[str, bool]:
+        if (
+            cache_store_path is not None
+            and cache_ttl_seconds > 0
+            and not state["cache_hit"]
+        ):
+            cache_sql(
+                cache_store_path,
+                state["question"],
+                state["schema"],
+                cache_model,
+                state["sql"],
+                cache_ttl_seconds,
+            )
         tracker.record(
             "workflow",
             "running",
@@ -214,6 +254,7 @@ def run_sql_workflow(
         "relevant": False,
         "evaluation_reason": "",
         "exhausted": False,
+        "cache_hit": False,
     }
     try:
         state = graph.compile().invoke(initial_state)
