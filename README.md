@@ -18,17 +18,33 @@ Cache entries are scoped to the normalized question, schema fingerprint, and mod
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
-pip install -r requirements.txt
-Copy-Item .env.example .env
+python -m pip install -r requirements.txt
+python -m pip install -e .
+if (-not (Test-Path .env)) { Copy-Item .env.example .env }
 python -m text_to_sql.init_db
 cd frontend
 npm install
 npm run build
 cd ..
-uvicorn text_to_sql.app:app --reload
+python -m uvicorn text_to_sql.app:app --app-dir src --host 127.0.0.1 --port 8000 --reload
 ```
 
 Set `OPENAI_API_KEY` in `.env`, then open `http://localhost:8000`.
+
+## Run the frontend in development
+
+Start FastAPI from the project root with the Uvicorn command above and keep it
+running. Check `http://127.0.0.1:8000/api/health` before starting Vite.
+
+In a second PowerShell terminal, run this from the project root:
+
+```powershell
+npm.cmd --prefix frontend run dev
+```
+
+Open the URL printed by Vite. An `ECONNREFUSED 127.0.0.1:8000` proxy error
+means Vite could not connect to FastAPI. Check the backend terminal for startup
+errors and confirm it is listening on port `8000`.
 
 ## Configuration
 

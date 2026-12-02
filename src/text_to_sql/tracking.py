@@ -56,7 +56,7 @@ class TrackingAgent:
                 ),
             )
             terminal = status == "failed" or (
-                stage == "execution" and status == "completed"
+                stage == "response" and status == "completed"
             )
             run_status = status if terminal else "running"
             connection.execute(
@@ -150,7 +150,7 @@ def create_tracking_run(store_path: Path, run_id: str) -> None:
         connection.execute(
             """
             INSERT INTO workflow_events (run_id, stage, status, detail, created_at)
-            VALUES (?, 'queued', 'completed', 'Request received; preparing workflow.', ?)
+            VALUES (?, 'queued', 'running', 'Request received; preparing workflow.', ?)
             """,
             (run_id, now),
         )

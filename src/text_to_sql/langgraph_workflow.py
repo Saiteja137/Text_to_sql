@@ -10,21 +10,18 @@ from langgraph.graph import END, StateGraph
 
 from .database import get_schema
 from .openai_client import OpenAIClient, OpenAIClientError
-from .sql_safety import SqlValidationError, validate_read_only_sql
+from .sql_safety import SqlValidationError, ValidationStage, validate_read_only_sql
 from .tracking import TrackingAgent, cache_sql, get_cached_sql
 
 
 class WorkflowState(TypedDict):
     question: str
     schema: str
-    database_path: str
-    max_attempts: int
     attempts: int
     sql: str
     feedback: str
     validation_error: str
     relevant: bool
-    evaluation_reason: str
     exhausted: bool
     cache_hit: bool
 
@@ -48,13 +45,13 @@ def run_sql_workflow(
     cache_model: str = "",
     cache_ttl_seconds: int = 0,
 ) -> tuple[str, int, str]:
-    path = database_path
+    path = Path(database_path)
 
     def load_schema(_: WorkflowState) -> dict[str, str]:
         started = time.monotonic()
         tracker.record("schema", "running", "Reading tables, columns, and relationships.")
         try:
-            schema = get_schema(Path(path))
+            schema = get_schema(path)
         except (OSError, RuntimeError, sqlite3.Error) as exc:
             elapsed = time.monotonic() - started
             logger.error("Database schema retrieval failed elapsed_seconds=%.1f error=%s", elapsed, exc)
@@ -76,6 +73,7 @@ def run_sql_workflow(
     def generate(state: WorkflowState) -> dict[str, object]:
         attempt = state["attempts"] + 1
         if attempt == 1 and cache_store_path is not None and cache_ttl_seconds > 0:
+            tracker.record("cache", "running", "Looking up SQL for this question and schema.")
             cached_sql = get_cached_sql(
                 cache_store_path, state["question"], state["schema"], cache_model
             )
@@ -91,7 +89,6 @@ def run_sql_workflow(
                     "sql": cached_sql,
                     "attempts": attempt,
                     "relevant": True,
-                    "evaluation_reason": "Validated SQL loaded from cache.",
                     "feedback": "",
                     "validation_error": "",
                     "cache_hit": True,
@@ -151,23 +148,36 @@ def run_sql_workflow(
             "sql": generated.sql,
             "attempts": attempt,
             "relevant": generated.relevant,
-            "evaluation_reason": generated.reason,
             "feedback": "" if generated.relevant else generated.reason,
             "validation_error": "",
             "cache_hit": False,
         }
 
-    def validate(state: WorkflowState) -> dict[str, str]:
+    def validate(state: WorkflowState) -> dict[str, str | bool]:
         attempt = state["attempts"]
-        tracker.record(
-            "validation",
-            "running",
-            "Checking single-statement, read-only SQL against SQLite.",
-            attempt=attempt,
-        )
+
+        def record_start(stage: ValidationStage) -> None:
+            tracker.record(
+                "validation",
+                "running",
+                f"Checking SQL {stage}.",
+                attempt=attempt,
+                metadata={"check": stage},
+            )
+
+        def record_pass(stage: ValidationStage) -> None:
+            tracker.record(
+                "validation",
+                "completed",
+                f"{stage.capitalize()} validation passed.",
+                attempt=attempt,
+                metadata={"check": stage},
+            )
+
         try:
             validate_read_only_sql(
-                state["sql"], Path(path), query_timeout_seconds
+                state["sql"], path, query_timeout_seconds,
+                on_start=record_start, on_pass=record_pass,
             )
         except SqlValidationError as exc:
             message = str(exc)
@@ -176,26 +186,35 @@ def run_sql_workflow(
                 "retrying",
                 message,
                 attempt=attempt,
+                metadata={"check": exc.stage},
             )
             return {
                 "validation_error": message,
                 "feedback": message,
                 "relevant": False,
             }
-        tracker.record("validation", "completed", "SQLite accepted the read-only query plan.", attempt=attempt)
         return {"validation_error": ""}
 
     def retry_or_finish(state: WorkflowState) -> dict[str, bool]:
-        exhausted = state["attempts"] >= state["max_attempts"]
+        exhausted = state["attempts"] >= max_attempts
         if exhausted:
             message = (
                 f"SQL did not pass validation and relevance self-check after "
                 f"{state['attempts']} attempt(s). Last feedback: {state['feedback']}"
             )
             tracker.record("workflow", "failed", message, attempt=state["attempts"])
+        else:
+            tracker.record(
+                "retry", "running", "Returning the rejected SQL and feedback to the model.",
+                attempt=state["attempts"],
+            )
         return {"exhausted": exhausted}
 
     def finish(state: WorkflowState) -> dict[str, bool]:
+        tracker.record(
+            "workflow", "running", "Preparing validated SQL for read-only execution.",
+            attempt=state["attempts"],
+        )
         if (
             cache_store_path is not None
             and cache_ttl_seconds > 0
@@ -211,7 +230,7 @@ def run_sql_workflow(
             )
         tracker.record(
             "workflow",
-            "running",
+            "completed",
             "SQL passed validation and relevance evaluation.",
             attempt=state["attempts"],
             metadata={"sql": state["sql"]},
@@ -219,10 +238,10 @@ def run_sql_workflow(
         return {}
 
     def after_generation(state: WorkflowState) -> str:
-        return "validate" if state["relevant"] else "retry"
+        return "validate" if state["relevant"] or state["sql"] else "retry"
 
     def after_validation(state: WorkflowState) -> str:
-        return "retry" if state["validation_error"] else "finish"
+        return "finish" if state["relevant"] and not state["validation_error"] else "retry"
 
     def after_retry(state: WorkflowState) -> str:
         return "end" if state["exhausted"] else "generate"
@@ -245,14 +264,11 @@ def run_sql_workflow(
     initial_state: WorkflowState = {
         "question": question,
         "schema": "",
-        "database_path": path,
-        "max_attempts": max_attempts,
         "attempts": 0,
         "sql": "",
         "feedback": "",
         "validation_error": "",
         "relevant": False,
-        "evaluation_reason": "",
         "exhausted": False,
         "cache_hit": False,
     }
@@ -264,6 +280,6 @@ def run_sql_workflow(
     if not state["relevant"] or state["exhausted"]:
         raise GenerationError(
             f"SQL did not pass validation and relevance self-check after "
-            f"{state['attempts']} attempt(s)."
+            f"{state['attempts']} attempt(s). Last feedback: {state['feedback']}"
         )
     return state["sql"], state["attempts"], state["schema"]

@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import sqlite3
+import time
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -106,6 +107,7 @@ def create_app(test_config: dict[str, Any] | None = None) -> FastAPI:
 
     def run_pipeline(run_id: str, question: str) -> None:
         tracker = TrackingAgent(state_path, run_id)
+        stage = "workflow"
         try:
             sql, attempts, _ = run_sql_workflow(
                 question=question,
@@ -122,6 +124,7 @@ def create_app(test_config: dict[str, Any] | None = None) -> FastAPI:
                 cache_model=settings["OPENAI_MODEL"],
                 cache_ttl_seconds=settings["QUERY_CACHE_TTL_SECONDS"],
             )
+            stage = "execution"
             tracker.record(
                 "execution",
                 "running",
@@ -140,11 +143,18 @@ def create_app(test_config: dict[str, Any] | None = None) -> FastAPI:
                 "completed",
                 "Query executed successfully through a read-only connection.",
                 attempt=attempts,
+            )
+            stage = "response"
+            tracker.record("response", "running", "Preparing SQL and result rows for the tracker.")
+            tracker.record(
+                "response",
+                "completed",
+                "Query results are ready.",
                 metadata={"sql": sql, "results": results},
             )
         except (GenerationError, OpenAIClientError, OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
             logger.error("Query workflow failed run_id=%s error=%s", run_id, exc)
-            tracker.record("workflow", "failed", f"Workflow stopped: {exc}")
+            tracker.record(stage, "failed", f"Workflow stopped: {exc}")
 
     @application.get("/api/health")
     async def health() -> dict[str, str]:
@@ -210,7 +220,8 @@ def create_app(test_config: dict[str, Any] | None = None) -> FastAPI:
                 latest_event_id = result["events"][-1]["id"] if result["events"] else 0
                 version = (result["updated_at"], latest_event_id)
                 if version != last_version:
-                    yield f"data: {json.dumps(result, ensure_ascii=False)}\n\n"
+                    snapshot = {**result, "server_time": time.time()}
+                    yield f"data: {json.dumps(snapshot, ensure_ascii=False)}\n\n"
                     last_version = version
                 if result["status"] in {"failed", "completed"}:
                     return

@@ -1,5 +1,7 @@
 import { useEffect, useState } from "react";
 import type { FormEvent } from "react";
+import { WorkflowDiagram } from "./WorkflowDiagram";
+import type { WorkflowEvent } from "./WorkflowDiagram";
 
 type QueryResults = {
   columns: string[];
@@ -7,20 +9,13 @@ type QueryResults = {
   truncated: boolean;
 };
 
-type WorkflowEvent = {
-  id: number;
-  stage: string;
-  status: string;
-  detail: string;
-  attempt: number | null;
-  created_at: number;
-};
-
 type WorkflowRun = {
   run_id: string;
   status: string;
-  current_stage: string;
-  attempts: number;
+  created_at: number;
+  updated_at: number;
+  server_time: number;
+  receivedAt: number;
   sql: string | null;
   results: QueryResults | null;
   error: string | null;
@@ -28,16 +23,6 @@ type WorkflowRun = {
 };
 
 const terminalStatuses = new Set(["completed", "failed"]);
-const stageNames: Record<string, string> = {
-  queued: "Queued",
-  schema: "Read database schema",
-  cache: "Check query cache",
-  generation: "Generate SQL",
-  validation: "Validate SQL",
-  evaluation: "Evaluate relevance",
-  workflow: "Complete workflow",
-  execution: "Execute read-only query",
-};
 
 async function api<T>(url: string, init?: RequestInit): Promise<T> {
   const response = await fetch(url, {
@@ -99,7 +84,7 @@ export default function App() {
       try {
         const nextRun = JSON.parse(event.data) as WorkflowRun;
         setError("");
-        setRun(nextRun);
+        setRun({ ...nextRun, receivedAt: performance.now() });
         if (terminalStatuses.has(nextRun.status)) stream.close();
       } catch (reason) {
         setError(reason instanceof Error ? reason.message : "Could not read workflow status.");
@@ -114,6 +99,7 @@ export default function App() {
     event.preventDefault();
     setSubmitting(true);
     setError("");
+    setRunId("");
     setRun(null);
     try {
       const response = await api<{ run_id: string }>("/api/query", {
@@ -141,7 +127,7 @@ export default function App() {
       </section>
       <div className="layout">
         <section className="panel ask-panel">
-          <div className="panel-heading"><span className="step">01</span><div><h2>Ask a question</h2><p>Be specific about filters and calculations.</p></div></div>
+          <div className="panel-heading"><div><h2>Ask a question</h2><p>Be specific about filters and calculations.</p></div></div>
           <form onSubmit={(event) => void submit(event)}>
             <label htmlFor="question">Your question</label>
             <textarea id="question" maxLength={1000} value={question} onChange={(event) => setQuestion(event.target.value)} placeholder="What is the average salary in the Artificial Intelligence department?" required />
@@ -150,23 +136,14 @@ export default function App() {
           {error && <div className="notice error">{error}</div>}
         </section>
         <section className="panel tracker-panel">
-          <div className="panel-heading"><span className="step">02</span><div><h2>Live process tracker</h2><p>Follow each workflow step.</p></div></div>
-          {!run && <p className="empty-state">Submit a question to watch cache lookup, generation, validation, and execution.</p>}
+          <div className="panel-heading"><h2>Live workflow architecture</h2></div>
+          <WorkflowDiagram run={run} starting={submitting || (Boolean(runId) && !run)} cacheEnabled={cacheEnabled} />
           {run && (
             <>
-              <div className="run-status"><span className={`dot ${run.status}`} /><strong>{stageNames[run.current_stage] ?? run.current_stage}</strong><span className="subtle">{run.status.replaceAll("_", " ")}</span></div>
-              <ol className="timeline">
-                {run.events.map((item) => (
-                  <li key={item.id} className={item.status}>
-                    <span className="timeline-icon">{item.status === "failed" ? "!" : item.status === "running" ? "…" : "✓"}</span>
-                    <div><div className="event-title">{stageNames[item.stage] ?? item.stage}{item.attempt ? ` · attempt ${item.attempt}` : ""}</div><p>{item.detail}</p><time>{new Date(item.created_at * 1000).toLocaleTimeString()}</time></div>
-                  </li>
-                ))}
-              </ol>
-              {run.sql && <><h3>Executed SQL (read-only)</h3><pre>{run.sql}</pre></>}
+              {run.sql && <><h3>{run.results ? "Executed SQL (read-only)" : "Generated SQL"}</h3><pre>{run.sql}</pre></>}
               {run.error && <div className="notice error">{run.error}</div>}
               {run.status === "completed" && run.results && (
-                <><div className="notice success">Executed successfully through a read-only connection.</div><Results results={run.results} /></>
+                <Results results={run.results} />
               )}
             </>
           )}
