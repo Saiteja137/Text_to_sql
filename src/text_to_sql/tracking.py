@@ -9,6 +9,7 @@ from contextlib import closing
 from pathlib import Path
 from typing import Any
 
+from .conversations import append_turn
 
 logger = logging.getLogger(__name__)
 
@@ -137,7 +138,9 @@ def initialize_tracking_store(store_path: Path) -> None:
             connection.execute("ALTER TABLE workflow_runs ADD COLUMN results_json TEXT")
 
 
-def create_tracking_run(store_path: Path, run_id: str) -> None:
+def create_tracking_run(
+    store_path: Path, run_id: str, *, conversation: tuple[str, str, str] | None = None
+) -> None:
     now = time.time()
     with closing(sqlite3.connect(store_path)) as connection, connection:
         connection.execute(
@@ -154,6 +157,9 @@ def create_tracking_run(store_path: Path, run_id: str) -> None:
             """,
             (run_id, now),
         )
+        if conversation is not None:
+            session_id, workspace_id, question = conversation
+            append_turn(connection, session_id, workspace_id, run_id, question)
 
 
 def get_tracking_run(store_path: Path, run_id: str) -> dict[str, Any] | None:

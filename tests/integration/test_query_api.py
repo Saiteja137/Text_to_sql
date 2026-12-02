@@ -11,6 +11,17 @@ from tests.support import DatabaseTestCase, FakeOpenAI
 
 
 class QueryApiTests(DatabaseTestCase):
+    def test_backend_root_opens_swagger_ui(self) -> None:
+        app = create_app({
+            "DATABASE_PATH": self.database_path,
+            "STATE_DB_PATH": self.state_path,
+        })
+        with TestClient(app) as web:
+            response = web.get("/")
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.url.path, "/docs")
+            self.assertIn("Swagger UI", response.text)
+
     def test_api_retries_validation_errors_then_executes_select(self) -> None:
         app = create_app({
             "DATABASE_PATH": self.database_path,

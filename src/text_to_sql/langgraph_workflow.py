@@ -44,6 +44,8 @@ def run_sql_workflow(
     cache_store_path: Path | None = None,
     cache_model: str = "",
     cache_ttl_seconds: int = 0,
+    conversation_history: str = "",
+    memory_examples: str = "",
 ) -> tuple[str, int, str]:
     path = Path(database_path)
 
@@ -106,7 +108,8 @@ def run_sql_workflow(
         started = time.monotonic()
         try:
             generated = client.generate_and_evaluate(
-                state["question"], state["schema"], state["sql"], state["feedback"]
+                state["question"], state["schema"], state["sql"], state["feedback"],
+                conversation_history, memory_examples,
             )
         except OpenAIClientError as exc:
             logger.error(

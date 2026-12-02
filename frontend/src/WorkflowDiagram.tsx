@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 
 const labels = {
   queued: "Request received",
+  memory: "Retrieve conversation memory",
   schema: "Read SQLite schema",
   cache: "Look up cached SQL",
   generation: "Generate SQL",
@@ -216,6 +217,7 @@ export function WorkflowDiagram({ run, starting, cacheEnabled }: {
       <div className="flow-graph" ref={graph} aria-label="Query workflow architecture">
         <div className="flow-main">
           {node("queued")}
+          {node("memory")}
           {node("schema")}
           {node("cache")}
           <div className="flow-loop">

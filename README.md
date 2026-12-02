@@ -22,14 +22,11 @@ python -m pip install -r requirements.txt
 python -m pip install -e .
 if (-not (Test-Path .env)) { Copy-Item .env.example .env }
 python -m text_to_sql.init_db
-cd frontend
-npm install
-npm run build
-cd ..
 python -m uvicorn text_to_sql.app:app --app-dir src --host 127.0.0.1 --port 8000 --reload
 ```
 
-Set `OPENAI_API_KEY` in `.env`, then open `http://localhost:8000`.
+Open `http://127.0.0.1:8000` to load Swagger UI. Set `OPENAI_API_KEY` in
+`.env` before running queries.
 
 ## Run the frontend in development
 
@@ -39,6 +36,7 @@ running. Check `http://127.0.0.1:8000/api/health` before starting Vite.
 In a second PowerShell terminal, run this from the project root:
 
 ```powershell
+npm.cmd --prefix frontend install
 npm.cmd --prefix frontend run dev
 ```
 
