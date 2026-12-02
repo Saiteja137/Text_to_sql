@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from text_to_sql.tracking import cache_sql, get_cached_sql
+from text_to_sql.storage.query_cache import cache_sql, get_cached_sql
 
 from tests.support import DatabaseTestCase
 

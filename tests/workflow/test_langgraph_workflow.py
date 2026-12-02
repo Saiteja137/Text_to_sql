@@ -1,14 +1,104 @@
 from __future__ import annotations
 
-from text_to_sql.langgraph_workflow import GenerationError, run_sql_workflow
-from text_to_sql.tracking import TrackingAgent, create_tracking_run, get_tracking_run
+import json
+from types import SimpleNamespace
+from unittest.mock import patch
 
-from tests.support import DatabaseTestCase, FakeOpenAI
+import httpx
+from groq import APIStatusError
+
+from text_to_sql.storage.database import get_schema
+from text_to_sql.workflows.langgraph_workflow import GenerationError, run_sql_workflow
+from text_to_sql.agents.groq_client import GroqClient
+from text_to_sql.observability.tracking import TrackingAgent, create_tracking_run, get_tracking_run
+
+from tests.support import DatabaseTestCase, FakeGroq
+
+
+def completion(sql: str) -> SimpleNamespace:
+    return SimpleNamespace(
+        id="test-completion",
+        choices=[SimpleNamespace(
+            finish_reason="stop",
+            message=SimpleNamespace(content=json.dumps({
+                "sql": sql, "relevant": True, "reason": "Returns employees.",
+            })),
+        )],
+    )
 
 
 class LangGraphWorkflowTests(DatabaseTestCase):
+    def test_rate_limit_retry_shares_budget_and_preserves_sql_feedback(self) -> None:
+        run_id = "rate-limit"
+        create_tracking_run(self.state_path, run_id)
+        response = httpx.Response(
+            429, headers={"Retry-After": "3"},
+            request=httpx.Request("POST", "https://api.groq.com/openai/v1/chat/completions"),
+        )
+        rate_limited = APIStatusError(
+            "Rate limited", response=response, body={"code": "rate_limit_exceeded"},
+        )
+        with (
+            patch("text_to_sql.agents.groq_client.Groq") as sdk,
+            patch("text_to_sql.workflows.langgraph_workflow.time.sleep") as wait,
+        ):
+            request = sdk.return_value.chat.completions.create
+            request.side_effect = [
+                completion("SELECT * FROM missing"),
+                rate_limited,
+                completion("SELECT * FROM employees"),
+            ]
+            sql, attempts, _ = run_sql_workflow(
+                question="Show employees",
+                database_path=str(self.database_path),
+                max_attempts=3,
+                query_timeout_seconds=5,
+                client=GroqClient("test-key", "test-model"),
+                tracker=TrackingAgent(self.state_path, run_id),
+            )
+            self.assertEqual((sql, attempts), ("SELECT * FROM employees", 3))
+            self.assertEqual(request.call_count, 3)
+            self.assertEqual(request.call_args_list[1].kwargs, request.call_args_list[2].kwargs)
+            self.assertIn("no such table: missing", request.call_args.kwargs["messages"][1]["content"])
+            wait.assert_called_once_with(3)
+
+    def test_retry_sends_full_context_in_model_request(self) -> None:
+        run_id = "retry-context"
+        create_tracking_run(self.state_path, run_id)
+        question = "How many employees are there?"
+        rejected_sql = "SELECT COUNT(*) FROM missing_table"
+        corrected_sql = "SELECT COUNT(*) FROM employees"
+
+        with patch("text_to_sql.agents.groq_client.Groq") as sdk:
+            request = sdk.return_value.chat.completions.create
+            request.side_effect = [completion(rejected_sql), completion(corrected_sql)]
+            sql, attempts, _ = run_sql_workflow(
+                question=question,
+                database_path=str(self.database_path),
+                max_attempts=2,
+                query_timeout_seconds=5,
+                client=GroqClient("test-key", "openai/gpt-oss-120b"),
+                tracker=TrackingAgent(self.state_path, run_id),
+            )
+
+        self.assertEqual((sql, attempts), (corrected_sql, 2))
+        original, retry = (call.kwargs for call in request.call_args_list)
+        system, user = retry["messages"]
+        self.assertEqual((system["role"], user["role"]), ("system", "user"))
+        self.assertIn("exactly one SELECT query", system["content"])
+        self.assertEqual(system, original["messages"][0])
+        self.assertIn(question, user["content"])
+        self.assertIn(get_schema(self.database_path), user["content"])
+        self.assertIn(rejected_sql, user["content"])
+        self.assertIn("Schema validation failed: no such table: missing_table", user["content"])
+        self.assertEqual(retry["model"], "openai/gpt-oss-120b")
+        self.assertEqual(retry["reasoning_effort"], "medium")
+        self.assertEqual(retry["max_completion_tokens"], 2048)
+        self.assertTrue(retry["response_format"]["json_schema"]["strict"])
+        self.assertFalse(retry["stream"])
+
     def test_workflow_reuses_cached_sql_without_model_call(self) -> None:
-        client = FakeOpenAI(["SELECT COUNT(*) FROM employees"])
+        client = FakeGroq(["SELECT COUNT(*) FROM employees"])
         common = {
             "question": "How many employees are there?",
             "database_path": str(self.database_path),
@@ -33,7 +123,7 @@ class LangGraphWorkflowTests(DatabaseTestCase):
 
     def test_workflow_stops_after_three_invalid_attempts(self) -> None:
         create_tracking_run(self.state_path, "retry")
-        client = FakeOpenAI(["DELETE FROM employees"] * 3)
+        client = FakeGroq(["DELETE FROM employees"] * 3)
         with self.assertRaisesRegex(GenerationError, "after 3 attempt"):
             run_sql_workflow(
                 question="Show employees",

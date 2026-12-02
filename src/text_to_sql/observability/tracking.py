@@ -1,15 +1,18 @@
+"""Persistent run state, workflow events, and model call metrics."""
+
 from __future__ import annotations
 
 import json
-import hashlib
 import logging
 import sqlite3
 import time
 from contextlib import closing
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
-from .conversations import append_turn
+from ..storage.conversations import append_turn
+from .model_call import ModelCall
 
 logger = logging.getLogger(__name__)
 
@@ -20,6 +23,23 @@ class TrackingAgent:
     def __init__(self, store_path: Path, run_id: str) -> None:
         self.store_path = store_path
         self.run_id = run_id
+
+    def record_model_call(self, call: ModelCall) -> None:
+        with closing(sqlite3.connect(self.store_path)) as connection, connection:
+            if call.total_tokens is not None:
+                connection.execute(
+                    """UPDATE workflow_runs SET
+                           prompt_tokens = COALESCE(prompt_tokens, 0) + ?,
+                           completion_tokens = COALESCE(completion_tokens, 0) + ?,
+                           total_tokens = COALESCE(total_tokens, 0) + ?
+                       WHERE run_id = ?""",
+                    (call.prompt_tokens or 0, call.completion_tokens or 0, call.total_tokens, self.run_id),
+                )
+            connection.execute(
+                """INSERT INTO workflow_events (run_id, stage, status, detail, metadata_json, created_at)
+                   VALUES (?, 'usage', 'completed', 'Model call metrics recorded.', ?, ?)""",
+                (self.run_id, json.dumps(asdict(call)), time.time()),
+            )
 
     def record(
         self,
@@ -67,6 +87,8 @@ class TrackingAgent:
                     attempts = COALESCE(?, attempts),
                     sql = COALESCE(?, sql),
                     results_json = COALESCE(?, results_json),
+                    answer = COALESCE(?, answer),
+                    context_json = COALESCE(?, context_json),
                     error = CASE WHEN ? = 'failed' THEN ? ELSE error END
                 WHERE run_id = ?
                 """,
@@ -81,6 +103,8 @@ class TrackingAgent:
                         if "results" in (metadata or {})
                         else None
                     ),
+                    (metadata or {}).get("answer"),
+                    json.dumps(metadata["context"]) if "context" in (metadata or {}) else None,
                     status,
                     detail[:2000],
                     self.run_id,
@@ -102,6 +126,11 @@ def initialize_tracking_store(store_path: Path) -> None:
                 attempts INTEGER NOT NULL DEFAULT 0,
                 sql TEXT,
                 results_json TEXT,
+                answer TEXT,
+                context_json TEXT,
+                prompt_tokens INTEGER,
+                completion_tokens INTEGER,
+                total_tokens INTEGER,
                 error TEXT
             );
             CREATE TABLE IF NOT EXISTS workflow_events (
@@ -116,19 +145,6 @@ def initialize_tracking_store(store_path: Path) -> None:
             );
             CREATE INDEX IF NOT EXISTS workflow_events_run_id_event_id
                 ON workflow_events(run_id, event_id);
-            CREATE TABLE IF NOT EXISTS query_cache (
-                cache_key TEXT PRIMARY KEY,
-                question TEXT NOT NULL,
-                schema_hash TEXT NOT NULL,
-                model TEXT NOT NULL,
-                sql TEXT NOT NULL,
-                created_at REAL NOT NULL,
-                expires_at REAL NOT NULL,
-                hit_count INTEGER NOT NULL DEFAULT 0,
-                last_hit_at REAL
-            );
-            CREATE INDEX IF NOT EXISTS query_cache_expires_at
-                ON query_cache(expires_at);
             """
         )
         columns = {
@@ -136,6 +152,13 @@ def initialize_tracking_store(store_path: Path) -> None:
         }
         if "results_json" not in columns:
             connection.execute("ALTER TABLE workflow_runs ADD COLUMN results_json TEXT")
+        if "answer" not in columns:
+            connection.execute("ALTER TABLE workflow_runs ADD COLUMN answer TEXT")
+        if "context_json" not in columns:
+            connection.execute("ALTER TABLE workflow_runs ADD COLUMN context_json TEXT")
+        for column in ("prompt_tokens", "completion_tokens", "total_tokens"):
+            if column not in columns:
+                connection.execute(f"ALTER TABLE workflow_runs ADD COLUMN {column} INTEGER")
 
 
 def create_tracking_run(
@@ -145,8 +168,9 @@ def create_tracking_run(
     with closing(sqlite3.connect(store_path)) as connection, connection:
         connection.execute(
             """
-            INSERT INTO workflow_runs (run_id, status, current_stage, created_at, updated_at)
-            VALUES (?, 'queued', 'queued', ?, ?)
+            INSERT INTO workflow_runs (run_id, status, current_stage, created_at, updated_at,
+                                       prompt_tokens, completion_tokens, total_tokens)
+            VALUES (?, 'queued', 'queued', ?, ?, 0, 0, 0)
             """,
             (run_id, now, now),
         )
@@ -165,6 +189,7 @@ def create_tracking_run(
 def get_tracking_run(store_path: Path, run_id: str) -> dict[str, Any] | None:
     with closing(sqlite3.connect(store_path)) as connection:
         connection.row_factory = sqlite3.Row
+        connection.execute("BEGIN")
         row = connection.execute(
             "SELECT * FROM workflow_runs WHERE run_id = ?", (run_id,)
         ).fetchone()
@@ -184,8 +209,13 @@ def get_tracking_run(store_path: Path, run_id: str) -> dict[str, Any] | None:
         "created_at": row["created_at"],
         "updated_at": row["updated_at"],
         "attempts": row["attempts"],
+        "prompt_tokens": row["prompt_tokens"],
+        "completion_tokens": row["completion_tokens"],
+        "total_tokens": row["total_tokens"],
+        "context": json.loads(row["context_json"]) if row["context_json"] else None,
         "sql": row["sql"],
         "results": json.loads(row["results_json"]) if row["results_json"] else None,
+        "answer": row["answer"],
         "error": row["error"],
         "events": [
             {
@@ -200,78 +230,3 @@ def get_tracking_run(store_path: Path, run_id: str) -> dict[str, Any] | None:
             for event in events
         ],
     }
-
-
-def _cache_key(question: str, schema: str, model: str) -> tuple[str, str]:
-    normalized_question = " ".join(question.split()).casefold()
-    schema_hash = hashlib.sha256(schema.encode("utf-8")).hexdigest()
-    material = f"{normalized_question}\0{schema_hash}\0{model.strip().casefold()}"
-    return hashlib.sha256(material.encode("utf-8")).hexdigest(), schema_hash
-
-
-def get_cached_sql(
-    store_path: Path,
-    question: str,
-    schema: str,
-    model: str,
-    *,
-    now: float | None = None,
-) -> str | None:
-    """Return a non-expired generated query and record the cache hit."""
-    checked_at = time.time() if now is None else now
-    key, _ = _cache_key(question, schema, model)
-    with closing(sqlite3.connect(store_path)) as connection, connection:
-        row = connection.execute(
-            "SELECT sql FROM query_cache WHERE cache_key = ? AND expires_at > ?",
-            (key, checked_at),
-        ).fetchone()
-        if row is None:
-            connection.execute(
-                "DELETE FROM query_cache WHERE cache_key = ? AND expires_at <= ?",
-                (key, checked_at),
-            )
-            return None
-        connection.execute(
-            "UPDATE query_cache SET hit_count = hit_count + 1, last_hit_at = ? "
-            "WHERE cache_key = ?",
-            (checked_at, key),
-        )
-    return str(row[0])
-
-
-def cache_sql(
-    store_path: Path,
-    question: str,
-    schema: str,
-    model: str,
-    sql: str,
-    ttl_seconds: int,
-    *,
-    now: float | None = None,
-) -> None:
-    """Persist a validated question-to-SQL mapping."""
-    created_at = time.time() if now is None else now
-    key, schema_hash = _cache_key(question, schema, model)
-    with closing(sqlite3.connect(store_path)) as connection, connection:
-        connection.execute(
-            """
-            INSERT INTO query_cache
-                (cache_key, question, schema_hash, model, sql, created_at, expires_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(cache_key) DO UPDATE SET
-                sql = excluded.sql,
-                created_at = excluded.created_at,
-                expires_at = excluded.expires_at,
-                hit_count = 0,
-                last_hit_at = NULL
-            """,
-            (
-                key,
-                " ".join(question.split()),
-                schema_hash,
-                model.strip(),
-                sql,
-                created_at,
-                created_at + ttl_seconds,
-            ),
-        )

@@ -6,7 +6,7 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
-from .database import initialize_database
+from .storage.database import initialize_database
 
 
 def main() -> None:

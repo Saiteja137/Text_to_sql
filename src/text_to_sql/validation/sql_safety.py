@@ -10,7 +10,7 @@ import sqlglot
 from sqlglot import exp
 from sqlglot.errors import SqlglotError
 
-from .database import connect_readonly
+from ..storage.database import connect_readonly
 
 
 ValidationStage = Literal["syntax", "schema", "security"]

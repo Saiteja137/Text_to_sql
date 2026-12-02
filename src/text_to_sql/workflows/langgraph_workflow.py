@@ -8,10 +8,13 @@ from typing import TypedDict
 
 from langgraph.graph import END, StateGraph
 
-from .database import get_schema
-from .openai_client import OpenAIClient, OpenAIClientError
-from .sql_safety import SqlValidationError, ValidationStage, validate_read_only_sql
-from .tracking import TrackingAgent, cache_sql, get_cached_sql
+from ..agents.groq_client import (
+    MAX_RETRY_WAIT_SECONDS, GroqClient, GroqClientError, RetryableGroqError, retry_delay_seconds,
+)
+from ..storage.database import get_schema
+from ..observability.tracking import TrackingAgent
+from ..storage.query_cache import cache_sql, get_cached_sql
+from ..validation.sql_safety import SqlValidationError, ValidationStage, validate_read_only_sql
 
 
 class WorkflowState(TypedDict):
@@ -24,6 +27,8 @@ class WorkflowState(TypedDict):
     relevant: bool
     exhausted: bool
     cache_hit: bool
+    model_error: str
+    retry_delay: float
 
 
 class GenerationError(RuntimeError):
@@ -39,7 +44,7 @@ def run_sql_workflow(
     database_path: str,
     max_attempts: int,
     query_timeout_seconds: float,
-    client: OpenAIClient,
+    client: GroqClient,
     tracker: TrackingAgent,
     cache_store_path: Path | None = None,
     cache_model: str = "",
@@ -47,6 +52,8 @@ def run_sql_workflow(
     conversation_history: str = "",
     memory_examples: str = "",
 ) -> tuple[str, int, str]:
+    if not 1 <= max_attempts <= 3:
+        raise ValueError("The SQL workflow supports 1 to 3 attempts.")
     path = Path(database_path)
 
     def load_schema(_: WorkflowState) -> dict[str, str]:
@@ -102,7 +109,7 @@ def run_sql_workflow(
         tracker.record(
             "generation",
             "running",
-            "Sending one OpenAI request to generate and self-check SQL.",
+            "Sending one Groq request to generate and self-check SQL.",
             attempt=attempt,
         )
         started = time.monotonic()
@@ -111,7 +118,18 @@ def run_sql_workflow(
                 state["question"], state["schema"], state["sql"], state["feedback"],
                 conversation_history, memory_examples,
             )
-        except OpenAIClientError as exc:
+        except RetryableGroqError as exc:
+            delay = retry_delay_seconds(exc, attempt)
+            if attempt < max_attempts and delay <= MAX_RETRY_WAIT_SECONDS:
+                tracker.record("generation", "retrying", str(exc), attempt=attempt)
+                return {"attempts": attempt, "model_error": str(exc), "retry_delay": delay}
+            attempt_label = "attempt" if attempt == 1 else "attempts"
+            message = f"SQL generation stopped after {attempt} {attempt_label}. {exc} Try again later."
+            if attempt < max_attempts:
+                message = f"{exc} Try again in at least {delay:g} seconds."
+            tracker.record("generation", "failed", message, attempt=attempt)
+            raise GenerationError(message) from exc
+        except GroqClientError as exc:
             logger.error(
                 "SQL generation and relevance check failed attempt=%s "
                 "elapsed_seconds=%.1f error=%s",
@@ -123,7 +141,7 @@ def run_sql_workflow(
             raise
         elapsed = time.monotonic() - started
         logger.info(
-            "Combined OpenAI response received attempt=%s relevant=%s "
+            "Combined Groq response received attempt=%s relevant=%s "
             "elapsed_seconds=%.1f sql_characters=%s",
             attempt,
             generated.relevant,
@@ -137,23 +155,25 @@ def run_sql_workflow(
             attempt=attempt,
             metadata={"sql": generated.sql, "relevant": generated.relevant},
         )
+        evaluation_reason = generated.reason or (
+            "The query is relevant."
+            if generated.relevant
+            else "The request is not answerable from this schema."
+        )
         tracker.record(
             "evaluation",
             "completed" if generated.relevant else "retrying",
-            generated.reason or (
-                "The query is relevant."
-                if generated.relevant
-                else "The request is not answerable from this schema."
-            ),
+            evaluation_reason,
             attempt=attempt,
         )
         return {
             "sql": generated.sql,
             "attempts": attempt,
             "relevant": generated.relevant,
-            "feedback": "" if generated.relevant else generated.reason,
+            "feedback": "" if generated.relevant else evaluation_reason,
             "validation_error": "",
             "cache_hit": False,
+            "model_error": "",
         }
 
     def validate(state: WorkflowState) -> dict[str, str | bool]:
@@ -200,17 +220,20 @@ def run_sql_workflow(
 
     def retry_or_finish(state: WorkflowState) -> dict[str, bool]:
         exhausted = state["attempts"] >= max_attempts
-        if exhausted:
-            message = (
-                f"SQL did not pass validation and relevance self-check after "
-                f"{state['attempts']} attempt(s). Last feedback: {state['feedback']}"
-            )
-            tracker.record("workflow", "failed", message, attempt=state["attempts"])
-        else:
+        if not exhausted:
+            model_error = state["model_error"]
+            delay = state["retry_delay"] if model_error else 0
+            detail = "Sending the original question, system instructions, schema, previous SQL, and error feedback to the model."
+            if model_error:
+                detail = f"Retrying the model in {delay:g} seconds. {model_error}"
             tracker.record(
-                "retry", "running", "Returning the rejected SQL and feedback to the model.",
+                "retry",
+                "running",
+                detail,
                 attempt=state["attempts"],
             )
+            if delay:
+                time.sleep(delay)
         return {"exhausted": exhausted}
 
     def finish(state: WorkflowState) -> dict[str, bool]:
@@ -241,6 +264,8 @@ def run_sql_workflow(
         return {}
 
     def after_generation(state: WorkflowState) -> str:
+        if state["model_error"]:
+            return "retry"
         return "validate" if state["relevant"] or state["sql"] else "retry"
 
     def after_validation(state: WorkflowState) -> str:
@@ -274,15 +299,22 @@ def run_sql_workflow(
         "relevant": False,
         "exhausted": False,
         "cache_hit": False,
+        "model_error": "",
+        "retry_delay": 0,
     }
     try:
         state = graph.compile().invoke(initial_state)
-    except OpenAIClientError as exc:
-        logger.error("LangGraph workflow could not complete its OpenAI request: %s", exc)
+    except GroqClientError as exc:
+        logger.error("LangGraph workflow could not complete its Groq request: %s", exc)
         raise
     if not state["relevant"] or state["exhausted"]:
-        raise GenerationError(
-            f"SQL did not pass validation and relevance self-check after "
-            f"{state['attempts']} attempt(s). Last feedback: {state['feedback']}"
+        attempts = state["attempts"]
+        attempt_label = "attempt" if attempts == 1 else "attempts"
+        message = (
+            f"Could not produce a valid read-only query after {attempts} {attempt_label}. "
+            "No query was executed. Try rephrasing the question with the data and filters you need. "
+            f"Last issue: {state['feedback']}"
         )
+        tracker.record("workflow", "failed", message, attempt=attempts)
+        raise GenerationError(message)
     return state["sql"], state["attempts"], state["schema"]

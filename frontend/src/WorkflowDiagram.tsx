@@ -1,4 +1,6 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useId, useState } from "react";
+import { formatTokens } from "./ChatMetrics";
+import type { RunMetrics } from "./ChatMetrics";
 
 const labels = {
   queued: "Request received",
@@ -13,11 +15,43 @@ const labels = {
   retry: "Retry with feedback",
   workflow: "Prepare validated SQL",
   execution: "Execute read-only query",
-  response: "Deliver query results",
+  answer: "Write grounded answer",
+  response: "Deliver response",
 } as const;
 
 type Stage = keyof typeof labels;
 type StageStatus = "running" | "completed" | "failed" | "retrying" | "waiting" | "skipped";
+
+const positions: Record<Stage, [number, number]> = {
+  queued: [24, 34], memory: [228, 34], schema: [432, 34], cache: [636, 34],
+  retry: [24, 166], generation: [228, 166], evaluation: [432, 166],
+  workflow: [24, 298], security: [228, 298], identifiers: [432, 298], syntax: [636, 298],
+  execution: [24, 430], answer: [228, 430], response: [432, 430],
+};
+
+type Wire = { from: Stage; to: Stage; path: string; branch?: "cache" | "retry" };
+const wires: Wire[] = [
+  { from: "queued", to: "memory", path: "M184 70 H228" },
+  { from: "memory", to: "schema", path: "M388 70 H432" },
+  { from: "schema", to: "cache", path: "M592 70 H636" },
+  { from: "cache", to: "generation", path: "M716 106 V133 H308 V166" },
+  { from: "cache", to: "syntax", path: "M716 106 V298", branch: "cache" },
+  { from: "generation", to: "evaluation", path: "M388 202 H432" },
+  { from: "evaluation", to: "syntax", path: "M592 202 H620 V266 H678 V298" },
+  { from: "syntax", to: "identifiers", path: "M636 334 H592" },
+  { from: "identifiers", to: "security", path: "M432 334 H388" },
+  { from: "security", to: "workflow", path: "M228 334 H184" },
+  { from: "workflow", to: "execution", path: "M104 370 V430" },
+  { from: "execution", to: "answer", path: "M184 466 H228" },
+  { from: "answer", to: "response", path: "M388 466 H432" },
+  { from: "execution", to: "response", path: "M104 502 V514 H512 V502" },
+  { from: "evaluation", to: "retry", path: "M512 238 V252 H104 V238", branch: "retry" },
+  { from: "syntax", to: "retry", path: "M716 370 V396 H205 V252 H104 V238", branch: "retry" },
+  { from: "identifiers", to: "retry", path: "M512 370 V396 H205 V252 H104 V238", branch: "retry" },
+  { from: "security", to: "retry", path: "M308 370 V396 H205 V252 H104 V238", branch: "retry" },
+  { from: "retry", to: "generation", path: "M184 202 H228", branch: "retry" },
+  { from: "generation", to: "retry", path: "M228 220 H184", branch: "retry" },
+];
 
 export type WorkflowEvent = {
   id: number;
@@ -26,16 +60,25 @@ export type WorkflowEvent = {
   detail: string;
   attempt: number | null;
   created_at: number;
-  metadata?: { check?: string; cache_hit?: boolean };
+  metadata?: {
+    check?: string; cache_hit?: boolean; sql?: string;
+    operation?: string; prompt_tokens?: number; completion_tokens?: number; total_tokens?: number;
+    elapsed_seconds?: number;
+  };
 };
 
-type Snapshot = {
-  status: string;
-  created_at: number;
-  updated_at: number;
+type QueryResults = {
+  columns: string[];
+  rows: (string | number | null)[][];
+  truncated: boolean;
+};
+
+export type WorkflowSnapshot = RunMetrics & {
   server_time: number;
   receivedAt: number;
   events: WorkflowEvent[];
+  sql: string | null;
+  results: QueryResults | null;
 };
 
 type Activity = {
@@ -59,7 +102,19 @@ function formatTime(seconds: number) {
   return `${Math.floor(seconds / 60)}m ${Math.floor(seconds % 60)}s`;
 }
 
-function readActivity(run: Snapshot | null, now: number) {
+function ResponseMetrics({ input, output, seconds }: {
+  input?: number | null; output?: number | null; seconds?: number;
+}) {
+  return (
+    <dl className="response-metrics">
+      <div><dt>Input tokens</dt><dd>{formatTokens(input)}</dd></div>
+      <div><dt>Output tokens</dt><dd>{formatTokens(output)}</dd></div>
+      <div><dt>Elapsed</dt><dd>{seconds == null ? "—" : formatTime(seconds)}</dd></div>
+    </dl>
+  );
+}
+
+function readActivity(run: WorkflowSnapshot | null, now: number) {
   const stages = new Map<Stage, Activity>();
   let current: Stage | undefined;
   let open: { stage: Stage; started: number } | undefined;
@@ -117,15 +172,35 @@ const statusLabels: Record<StageStatus, string> = {
   skipped: "Skipped",
 };
 
+function ResultsTable({ results, preview }: { results: QueryResults; preview: boolean }) {
+  const rows = preview ? results.rows.slice(0, 8) : results.rows;
+  return (
+    <div className="flow-artifact">
+      <p>{results.rows.length === 0 ? "No matching rows." : `${rows.length} of ${results.rows.length} returned rows`}{results.truncated ? " · Result limit reached" : ""}</p>
+      {results.columns.length > 0 && (
+        <div className="table-scroll">
+          <table aria-label="SQL query results">
+            <thead><tr>{results.columns.map((column, index) => <th key={index}>{column}</th>)}</tr></thead>
+            <tbody>
+              {rows.map((row, rowIndex) => (
+                <tr key={rowIndex}>{row.map((value, index) => <td key={index}>{value ?? "NULL"}</td>)}</tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </div>
+  );
+}
+
 export function WorkflowDiagram({ run, starting, cacheEnabled }: {
-  run: Snapshot | null;
+  run: WorkflowSnapshot | null;
   starting: boolean;
   cacheEnabled: boolean | null;
 }) {
   const [tick, setTick] = useState(0);
-  const graph = useRef<HTMLDivElement>(null);
-  const cursor = useRef<HTMLSpanElement>(null);
-  const lastEventId = useRef(0);
+  const markerId = useId();
+  const [selected, setSelected] = useState<Stage>();
   const finished = run?.status === "completed" || run?.status === "failed";
   const now = run
     ? finished ? run.updated_at : run.server_time + Math.max(0, tick - run.receivedAt) / 1000
@@ -136,6 +211,18 @@ export function WorkflowDiagram({ run, starting, cacheEnabled }: {
   const activeEvent = active ? stages.get(active)?.event : undefined;
   const stillWaiting = !finished && activeEvent?.status === "running"
     && now - activeEvent.created_at >= 5;
+  const inspected = selected ?? active;
+  const inspectedActivity = inspected ? stages.get(inspected) : undefined;
+  const inspectedOperation = inspected === "generation" ? "generate_and_evaluate"
+    : inspected === "answer" ? "answer_question" : undefined;
+  const modelCalls = inspectedOperation ? run?.events.filter(
+    (event) => event.stage === "usage" && event.metadata?.operation === inspectedOperation,
+  ) ?? [] : [];
+  const route = (run?.events ?? []).reduce<Stage[]>((path, event) => {
+    const stage = eventStage(event);
+    if (stage && path.at(-1) !== stage) path.push(stage);
+    return path;
+  }, []);
 
   useEffect(() => {
     if (!run || finished) return;
@@ -143,44 +230,17 @@ export function WorkflowDiagram({ run, starting, cacheEnabled }: {
     return () => window.clearInterval(timer);
   }, [run, finished]);
 
-  useLayoutEffect(() => {
-    const container = graph.current;
-    const marker = cursor.current;
-    if (!run) lastEventId.current = 0;
-    if (!container || !marker || !active) return;
+  const generated = run?.events.reduce<string | undefined>(
+    (sql, event) => event.stage === "generation" ? event.metadata?.sql ?? sql : sql, undefined,
+  );
+  const cached = stages.get("cache")?.event.metadata?.sql;
 
-    const transformAt = (stage: Stage) => {
-      const target = container.querySelector(`[data-stage="${stage}"] .flow-port`);
-      if (!target) return "none";
-      const origin = container.getBoundingClientRect();
-      const port = target.getBoundingClientRect();
-      return `translate(${port.left - origin.left + port.width / 2}px, ${port.top - origin.top + port.height / 2}px)`;
-    };
-    const stops: Stage[] = [];
-    for (const event of run?.events ?? []) {
-      if (event.id <= lastEventId.current) continue;
-      lastEventId.current = event.id;
-      const stage = eventStage(event);
-      if (!stage || (stage === "workflow" && event.status === "failed" && active !== stage)) continue;
-      if (stops.at(-1) !== stage) stops.push(stage);
-    }
-    if (stops.at(-1) !== active) stops.push(active);
-
-    const previousTransform = getComputedStyle(marker).transform;
-    marker.getAnimations().forEach((animation) => animation.cancel());
-    marker.style.transform = transformAt(active);
-    if (previousTransform !== "none" && !window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
-      marker.animate(
-        [{ transform: previousTransform }, ...stops.map((stage) => ({ transform: transformAt(stage) }))],
-        { duration: Math.min(840, stops.length * 120), easing: "ease-in-out" },
-      );
-    }
-    const observer = new ResizeObserver(() => {
-      marker.style.transform = transformAt(active);
-    });
-    observer.observe(container);
-    return () => observer.disconnect();
-  }, [active, run, stillWaiting]);
+  function artifact(stage: Stage, preview: boolean) {
+    const sql = stage === "generation" ? generated : stage === "cache" ? cached : undefined;
+    if (sql) return <pre className="flow-sql">{sql}</pre>;
+    if (stage === "execution" && run?.results) return <ResultsTable results={run.results} preview={preview} />;
+    return null;
+  }
 
   function node(stage: Stage) {
     const entry = stages.get(stage);
@@ -188,22 +248,24 @@ export function WorkflowDiagram({ run, starting, cacheEnabled }: {
       || ((stage === "generation" || stage === "evaluation") && cacheHit);
     const status = (entry?.event.status ?? (active === stage ? "running" : skipped ? "skipped" : "waiting")) as StageStatus;
     const duration = stage === "evaluation" && entry
-      ? "Shared model call"
+      ? "Shared call"
       : entry?.seconds != null ? formatTime(entry.seconds) : "—";
+    const [left, top] = positions[stage];
+    const preview = artifact(stage, true);
     return (
-      <div className="flow-node" data-stage={stage} data-status={status} aria-current={active === stage ? "step" : undefined}>
-        <span className="flow-port" aria-hidden="true" />
-        <div className="flow-node-label">
+      <div key={stage} className="flow-node-anchor" style={{ left, top }} data-stage={stage}>
+        <button type="button" className="flow-node" data-status={status}
+          aria-current={active === stage ? "step" : undefined}
+          aria-pressed={inspected === stage} onClick={() => setSelected(selected === stage ? undefined : stage)}>
+          <span className="flow-node-meta"><span><i />{statusLabels[status]}</span><span className="flow-time">{duration}</span></span>
           <strong>{labels[stage]}</strong>
-          <span>{statusLabels[status]}{entry?.event.attempt ? ` · Attempt ${entry.event.attempt}` : ""}{entry?.rejected ? ` · ${entry.rejected} rejected` : ""}</span>
-          {entry?.lastRejection && (
-            <details className="flow-rejection">
-              <summary>Last rejection</summary>
-              <p>{entry.lastRejection}</p>
-            </details>
-          )}
-        </div>
-        <span className="flow-time">{duration}</span>
+        </button>
+        {preview && (
+          <div className="flow-popover">
+            <strong>{stage === "execution" ? "Query results" : stage === "cache" ? "Cached SQL" : "Generated SQL"}</strong>
+            {preview}
+          </div>
+        )}
       </div>
     );
   }
@@ -212,45 +274,46 @@ export function WorkflowDiagram({ run, starting, cacheEnabled }: {
     <>
       <div className="flow-summary">
         <strong role="status">{active ? `${labels[active]} · ${finished ? run?.status === "failed" ? "Failed" : "Complete" : activeEvent?.status === "running" || !activeEvent ? "Running" : "In progress"}` : "Ready for a question"}</strong>
-        <span>Total <b className="flow-time">{run ? formatTime(Math.max(0, now - run.created_at)) : "—"}</b></span>
+        {run && <ResponseMetrics input={run.prompt_tokens} output={run.completion_tokens} seconds={Math.max(0, now - run.created_at)} />}
       </div>
-      <div className="flow-graph" ref={graph} aria-label="Query workflow architecture">
-        <div className="flow-main">
-          {node("queued")}
-          {node("memory")}
-          {node("schema")}
-          {node("cache")}
-          <div className="flow-loop">
-            <div className="flow-checks">
-              <div className={`flow-branch${cacheHit ? " is-hit" : ""}`}>
-                <div className="flow-model">
-                  <span className="flow-caption">Cache miss or retry</span>
-                  {node("generation")}
-                  {node("evaluation")}
-                </div>
-                <span className="flow-bypass">Cache hit ↓</span>
-              </div>
-              <div className="flow-validation">
-                {node("syntax")}
-                {node("identifiers")}
-                {node("security")}
-              </div>
-            </div>
-            <aside className={`flow-feedback${stages.has("retry") ? " was-used" : ""}`}>
-              <span className="flow-caption">↶ Back to model</span>
-              {node("retry")}
-            </aside>
-          </div>
-          {node("workflow")}
-          {node("execution")}
-          {node("response")}
+      <div className="flow-viewport" role="region" aria-label="Scrollable workflow graph" tabIndex={0}>
+        <div className="flow-canvas">
+          <svg className="flow-wires" viewBox="0 0 820 526" aria-hidden="true">
+            <defs>
+              <marker id={markerId} markerWidth="6" markerHeight="6" refX="5" refY="3" orient="auto">
+                <path d="M0 0 6 3 0 6Z" fill="context-stroke" />
+              </marker>
+            </defs>
+            {wires.map(({ from, to, path, branch }) => {
+              const traversed = route.some((stage, index) => stage === from && route[index + 1] === to);
+              const live = traversed && !finished && active === to && route.at(-2) === from;
+              return <path key={`${from}-${to}`} d={path} data-branch={branch}
+                data-traversed={traversed} data-live={live} markerEnd={`url(#${markerId})`} />;
+            })}
+            <text x="517" y="125">CACHE MISS</text>
+            <text x="727" y="147" data-selected={cacheHit}>CACHE HIT</text>
+            <text x="298" y="389">VALIDATION REJECTED</text>
+          </svg>
+          {(Object.keys(positions) as Stage[]).map(node)}
         </div>
-        <span className="flow-cursor" ref={cursor} data-visible={Boolean(active)} data-failed={run?.status === "failed"} aria-hidden="true" />
       </div>
-      {activeEvent && <p className="flow-detail">{activeEvent.detail}</p>}
-      {stillWaiting && (
-        <p className="flow-detail">Still waiting at this stage.</p>
-      )}
+      <div className="flow-inspector">
+        <strong>{inspected ? labels[inspected] : "Stage details"}</strong>
+        <p>{inspectedActivity?.event.detail ?? (inspected ? "This stage has no activity for the selected question." : "Select a node to inspect its activity.")}</p>
+        {inspectedActivity?.event.attempt && <p>Attempt {inspectedActivity.event.attempt}</p>}
+        {modelCalls.map((call, index) => (
+          <div className="model-call" key={call.id}>
+            <p>Model call {index + 1}</p>
+            <ResponseMetrics input={call.metadata?.prompt_tokens} output={call.metadata?.completion_tokens}
+              seconds={call.metadata?.elapsed_seconds} />
+          </div>
+        ))}
+        {inspectedActivity?.lastRejection && inspectedActivity.lastRejection !== inspectedActivity.event.detail && (
+          <p className="flow-rejection">Last rejection · {inspectedActivity.lastRejection}</p>
+        )}
+        {stillWaiting && inspected === active && <p>Still waiting at this stage.</p>}
+        {inspected && artifact(inspected, false)}
+      </div>
     </>
   );
 }

@@ -1,32 +1,20 @@
 import { useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import { WorkflowDiagram } from "./WorkflowDiagram";
-import type { WorkflowEvent } from "./WorkflowDiagram";
+import type { WorkflowSnapshot } from "./WorkflowDiagram";
+import { ContextWindow } from "./ChatMetrics";
+import type { RunMetrics } from "./ChatMetrics";
 
-type QueryResults = {
-  columns: string[];
-  rows: (string | number | null)[][];
-  truncated: boolean;
-};
-
-type Answer = {
+type Answer = RunMetrics & {
   run_id: string;
-  status: string;
-  sql: string | null;
-  results: QueryResults | null;
+  answer: string | null;
   error: string | null;
 };
 
 type Turn = Answer & { question: string };
 type Session = { session_id: string; title: string; updated_at: number };
 type Conversation = Session & { turns: Turn[] };
-type WorkflowRun = Answer & {
-  created_at: number;
-  updated_at: number;
-  server_time: number;
-  receivedAt: number;
-  events: WorkflowEvent[];
-};
+type WorkflowRun = Answer & WorkflowSnapshot;
 
 const terminalStatuses = new Set(["completed", "failed"]);
 
@@ -53,28 +41,6 @@ async function api<T>(workspaceId: string, url: string, init?: RequestInit): Pro
   return (await response.json()) as T;
 }
 
-function Results({ results }: { results: QueryResults }) {
-  if (results.rows.length === 0) return <p>No rows matched your question.</p>;
-  if (results.rows.length === 1 && results.columns.length === 1 && !results.truncated) {
-    return <p>{results.columns[0].replaceAll("_", " ")}: <strong>{results.rows[0][0] ?? "NULL"}</strong></p>;
-  }
-  return (
-    <section className="results" aria-label="Query results">
-      <p>{results.truncated ? "Showing the first " : "Returned "}{results.rows.length} rows.</p>
-      <div className="table-scroll">
-        <table>
-          <thead><tr>{results.columns.map((column, index) => <th key={index}>{column}</th>)}</tr></thead>
-          <tbody>
-            {results.rows.map((row, rowIndex) => (
-              <tr key={rowIndex}>{row.map((value, index) => <td key={index}>{value ?? "NULL"}</td>)}</tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
-    </section>
-  );
-}
-
 function ViewIcon({ graph }: { graph: boolean }) {
   return (
     <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" aria-hidden="true">
@@ -94,6 +60,7 @@ export default function App() {
   const [runId, setRunId] = useState("");
   const [run, setRun] = useState<WorkflowRun | null>(null);
   const [cacheEnabled, setCacheEnabled] = useState<boolean | null>(null);
+  const [contextLimit, setContextLimit] = useState<number | null>(null);
   const [error, setError] = useState("");
   const [streamError, setStreamError] = useState("");
   const [loading, setLoading] = useState(true);
@@ -123,8 +90,11 @@ export default function App() {
       }
     }
     void load();
-    void api<{ cache_enabled: boolean }>(workspaceId, "/api/config", options)
-      .then((config) => setCacheEnabled(config.cache_enabled))
+    void api<{ cache_enabled: boolean; chat_context_max_tokens: number }>(workspaceId, "/api/config", options)
+      .then((config) => {
+        setCacheEnabled(config.cache_enabled);
+        setContextLimit(config.chat_context_max_tokens);
+      })
       .catch(() => {});
     return () => controller.abort();
   }, [workspaceId]);
@@ -138,14 +108,16 @@ export default function App() {
       stream.onmessage = (event) => {
         const snapshot = JSON.parse(event.data) as WorkflowRun;
         setStreamError("");
-        if (snapshot.run_id === runId) setRun({ ...snapshot, receivedAt: performance.now() });
-        if (!terminalStatuses.has(snapshot.status)) return;
-        stream.close();
-        const { status, sql, results, error: runError } = snapshot;
+        const receivedAt = performance.now();
+        if (snapshot.run_id === runId) setRun({ ...snapshot, receivedAt });
+        if (terminalStatuses.has(snapshot.status)) stream.close();
+        const { status, answer, error: runError, created_at, updated_at,
+          prompt_tokens, completion_tokens, total_tokens, context } = snapshot;
         setConversation((chat) => chat && ({
           ...chat,
           turns: chat.turns.map((turn) => turn.run_id === snapshot.run_id
-            ? { ...turn, status, sql, results, error: runError }
+            ? { ...turn, status, answer, error: runError, created_at, updated_at,
+                prompt_tokens, completion_tokens, total_tokens, context }
             : turn),
         }));
       };
@@ -198,7 +170,12 @@ export default function App() {
         method: "POST",
         body: JSON.stringify({ question: text, session_id: chat.session_id }),
       });
-      const turn = { question: text, run_id: response.run_id, status: "queued", sql: null, results: null, error: null };
+      const started = Date.now() / 1000;
+      const turn: Turn = {
+        question: text, run_id: response.run_id, status: "queued", answer: null, error: null,
+        created_at: started, updated_at: started,
+        prompt_tokens: 0, completion_tokens: 0, total_tokens: 0, context: null,
+      };
       setConversation({ ...chat, turns: [...chat.turns, turn] });
       setQuestion("");
       setRun(null);
@@ -217,7 +194,7 @@ export default function App() {
   return (
     <main className="chat-shell">
       <aside className="chat-sidebar" aria-label="Conversations">
-        <span className="brand">COLLEGE DATA <span>ASSISTANT</span></span>
+        <span className="brand"><span className="brand-mark" aria-hidden="true">&gt;_</span>College Data</span>
         <button className="new-chat" disabled={loading || submitting} onClick={() => {
           clearView();
           setConversation(null);
@@ -242,6 +219,7 @@ export default function App() {
             <button aria-pressed={view === "graph"} onClick={() => setView("graph")}><ViewIcon graph />Graph View</button>
           </nav>
         </header>
+        {view === "graph" && <ContextWindow turns={turns} configuredLimit={contextLimit} />}
         {error && <div className="notice error" role="alert">{error}</div>}
         {streamError && <div className="notice" role="status">{streamError}</div>}
         {view === "chat" ? (
@@ -252,15 +230,10 @@ export default function App() {
                 <article className="chat-turn" key={turn.run_id}>
                   <p className="user-message">{turn.question}</p>
                   <div className="assistant-message">
-                    <strong>Data assistant</strong>
-                    {turn.results && <Results results={turn.results} />}
+                    {turn.answer && <p className="answer-text">{turn.answer}</p>}
                     {turn.error && <p className="notice error">{turn.error}</p>}
                     {!terminalStatuses.has(turn.status) && <p role="status">Working on your question…</p>}
-                    {turn.sql && <details><summary>View SQL</summary><pre>{turn.sql}</pre></details>}
-                    <button className="trace-link" onClick={() => {
-                      setRunId(turn.run_id);
-                      setView("graph");
-                    }}>View workflow <span aria-hidden="true">→</span></button>
+                    {turn.status === "completed" && !turn.answer && <p>This earlier run has results in Graph View.</p>}
                   </div>
                 </article>
               ))}

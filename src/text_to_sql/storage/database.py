@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import sqlite3
-from pathlib import Path
 import time
+from contextlib import closing
+from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
+from .college_seed import seed_student_dataset
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS departments (
@@ -68,7 +70,7 @@ INSERT OR IGNORE INTO employees VALUES
     (9, 'Lucas Martin', 'lucas.martin@example.edu', 5, 72000, '2022-11-07'),
     (10, 'Isabella Lee', 'isabella.lee@example.edu', 2, 108000, '2019-06-03');
 
-INSERT OR IGNORE INTO students VALUES
+INSERT OR IGNORE INTO students (student_id, student_name, email, program, enrollment_year) VALUES
     (101, 'Amira Khan', 'amira.khan@example.edu', 'Artificial Intelligence', 2023),
     (102, 'Oliver Smith', 'oliver.smith@example.edu', 'Computer Science', 2022),
     (103, 'Priya Nair', 'priya.nair@example.edu', 'Mathematics', 2024),
@@ -86,7 +88,9 @@ INSERT OR IGNORE INTO courses VALUES
     (203, 'Database Systems', 2, 4),
     (204, 'Algorithms', 2, 4),
     (205, 'Applied Statistics', 3, 3),
-    (206, 'Business Intelligence', 4, 3);
+    (206, 'Business Intelligence', 4, 3),
+    (207, 'Discrete Mathematics', 3, 4),
+    (208, 'Financial Analytics', 4, 3);
 
 INSERT OR IGNORE INTO enrollments VALUES
     (1, 101, 201, 'Fall 2025', 'A'),
@@ -106,14 +110,10 @@ INSERT OR IGNORE INTO enrollments VALUES
 
 def initialize_database(path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    connection = sqlite3.connect(path)
-    try:
+    with closing(sqlite3.connect(path)) as connection, connection:
         connection.execute("PRAGMA foreign_keys = ON")
-        connection.executescript(SCHEMA_SQL)
-        connection.executescript(SEED_SQL)
-        connection.commit()
-    finally:
-        connection.close()
+        connection.executescript("BEGIN IMMEDIATE;\n" + SCHEMA_SQL + SEED_SQL)
+        seed_student_dataset(connection)
 
 
 def _readonly_uri(path: Path) -> str:
@@ -187,7 +187,7 @@ def execute_read_only(
     max_result_rows: int,
 ) -> dict[str, Any]:
     """Validate and execute a query through a strictly read-only connection."""
-    from .sql_safety import apply_read_only_authorizer, validate_read_only_sql
+    from ..validation.sql_safety import apply_read_only_authorizer, validate_read_only_sql
 
     validate_read_only_sql(sql, database_path, query_timeout_seconds)
     connection = connect_readonly(database_path, query_timeout_seconds)
