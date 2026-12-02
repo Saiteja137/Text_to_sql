@@ -3,6 +3,7 @@ from __future__ import annotations
 import sqlite3
 import time
 from contextlib import closing
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -133,7 +134,17 @@ def connect_readonly(path: Path, timeout_seconds: float = 5.0) -> sqlite3.Connec
     return connection
 
 
-def get_schema(path: Path) -> str:
+@dataclass(frozen=True)
+class SchemaSnapshot:
+    full: str
+    prompt: str
+
+
+def _schema_name(name: str) -> str:
+    return name if name.isidentifier() else '"' + name.replace('"', '""') + '"'
+
+
+def read_schema(path: Path) -> SchemaSnapshot:
     connection = connect_readonly(path)
     try:
         tables = connection.execute(
@@ -147,6 +158,7 @@ def get_schema(path: Path) -> str:
             raise RuntimeError(f"No application tables found in database: {path}")
 
         descriptions: list[str] = []
+        prompt_lines = ["PK = primary key, NN = not null, FK = foreign key."]
         for table_row in tables:
             table_name = str(table_row["name"])
             escaped_name = table_name.replace('"', '""')
@@ -169,9 +181,26 @@ def get_schema(path: Path) -> str:
                 + "\n".join(column_lines)
                 + ("\nRelationships:\n" + "\n".join(relation_lines) if relation_lines else "")
             )
-        return "\n\n".join(descriptions)
+            compact_columns = [
+                " ".join(filter(None, (
+                    _schema_name(column["name"]), column["type"] or "?",
+                    "PK" if column["pk"] else "", "NN" if column["notnull"] else "",
+                )))
+                for column in columns
+            ]
+            name = _schema_name(table_name)
+            prompt_lines.append(f"{name}({', '.join(compact_columns)})")
+            for relation in foreign_keys:
+                target = _schema_name(relation["table"])
+                target_column = f".{_schema_name(relation['to'])}" if relation["to"] else " PK"
+                prompt_lines.append(f"FK {name}.{_schema_name(relation['from'])} -> {target}{target_column}")
+        return SchemaSnapshot("\n\n".join(descriptions), "\n".join(prompt_lines))
     finally:
         connection.close()
+
+
+def get_schema(path: Path) -> str:
+    return read_schema(path).full
 
 
 def json_safe(value: Any) -> Any:

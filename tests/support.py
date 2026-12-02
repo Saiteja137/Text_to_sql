@@ -22,7 +22,7 @@ class FakeGroq:
         self.call_count += 1
         return GeneratedQuery(next(self.responses), True, "Relevant to the schema.")
 
-    def answer_question(self, evidence: str) -> str:
+    def answer_question(self, evidence: str, *, on_text=None) -> str:
         self.answer_requests.append(evidence)
         return "There are 10 employees."
 

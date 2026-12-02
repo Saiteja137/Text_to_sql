@@ -8,15 +8,68 @@ import type { RunMetrics } from "./ChatMetrics";
 type Answer = RunMetrics & {
   run_id: string;
   answer: string | null;
+  answer_draft: string | null;
   error: string | null;
 };
 
-type Turn = Answer & { question: string };
+type Turn = Answer & { question: string; user_name: string | null };
 type Session = { session_id: string; title: string; updated_at: number };
 type Conversation = Session & { turns: Turn[] };
 type WorkflowRun = Answer & WorkflowSnapshot;
 
 const terminalStatuses = new Set(["completed", "failed"]);
+const messageTime = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "medium" });
+const displayNameKey = "college-data.display-name";
+
+function MessageHeader({ sender, timestamp }: { sender: string; timestamp?: number }) {
+  const date = timestamp === undefined ? null : new Date(timestamp * 1000);
+  return (
+    <header className="message-header">
+      <strong>{sender}</strong>
+      {date && <time dateTime={date.toISOString()}>{messageTime.format(date)}</time>}
+    </header>
+  );
+}
+
+function ChatTurn({ turn }: { turn: Turn }) {
+  const pending = !terminalStatuses.has(turn.status);
+  const [visibleAnswer, setVisibleAnswer] = useState(turn.answer);
+  const wasPending = useRef(pending);
+  const sawDraft = useRef(Boolean(turn.answer_draft));
+
+  useEffect(() => {
+    if (turn.answer_draft) sawDraft.current = true;
+    if (!turn.answer || !wasPending.current || sawDraft.current || window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+      setVisibleAnswer(turn.answer);
+      return;
+    }
+    const answer = turn.answer;
+    let length = 0;
+    const timer = window.setInterval(() => {
+      length += Math.max(8, Math.ceil(answer.length / 16));
+      setVisibleAnswer(answer.slice(0, length));
+      if (length >= answer.length) window.clearInterval(timer);
+    }, 32);
+    return () => window.clearInterval(timer);
+  }, [turn.answer, turn.answer_draft]);
+
+  const text = pending ? turn.answer_draft : visibleAnswer;
+  return (
+    <article className="chat-turn">
+      <div className="user-message">
+        <MessageHeader sender={turn.user_name || "User"} timestamp={turn.created_at} />
+        <p>{turn.question}</p>
+      </div>
+      <div className="assistant-message">
+        <MessageHeader sender="Student Assistant" timestamp={pending ? undefined : turn.updated_at} />
+        {text && <p className="answer-text">{text}</p>}
+        {turn.error && <p className="notice error">{turn.error}</p>}
+        {pending && !text && <p role="status">Working on your question…</p>}
+        {turn.status === "completed" && !turn.answer && <p>This earlier run has results in Graph View.</p>}
+      </div>
+    </article>
+  );
+}
 
 function getWorkspaceId() {
   const key = "college-data.workspace";
@@ -53,6 +106,7 @@ function ViewIcon({ graph }: { graph: boolean }) {
 
 export default function App() {
   const [workspaceId] = useState(getWorkspaceId);
+  const [displayName, setDisplayName] = useState(() => localStorage.getItem(displayNameKey) ?? "");
   const [sessions, setSessions] = useState<Session[]>([]);
   const [conversation, setConversation] = useState<Conversation | null>(null);
   const [question, setQuestion] = useState("");
@@ -111,12 +165,12 @@ export default function App() {
         const receivedAt = performance.now();
         if (snapshot.run_id === runId) setRun({ ...snapshot, receivedAt });
         if (terminalStatuses.has(snapshot.status)) stream.close();
-        const { status, answer, error: runError, created_at, updated_at,
+        const { status, answer, answer_draft, error: runError, created_at, updated_at,
           prompt_tokens, completion_tokens, total_tokens, context } = snapshot;
         setConversation((chat) => chat && ({
           ...chat,
           turns: chat.turns.map((turn) => turn.run_id === snapshot.run_id
-            ? { ...turn, status, answer, error: runError, created_at, updated_at,
+            ? { ...turn, status, answer, answer_draft, error: runError, created_at, updated_at,
                 prompt_tokens, completion_tokens, total_tokens, context }
             : turn),
         }));
@@ -128,7 +182,7 @@ export default function App() {
 
   useEffect(() => {
     if (view === "chat" && latestTurn) threadEnd.current?.scrollIntoView({ block: "nearest" });
-  }, [view, latestTurn?.run_id, latestTurn?.status]);
+  }, [view, latestTurn?.run_id, latestTurn?.status, latestTurn?.answer_draft]);
 
   function clearView() {
     setQuestion("");
@@ -166,13 +220,15 @@ export default function App() {
         setConversation(chat);
         setSessions((current) => [session, ...current]);
       }
+      const userName = displayName.trim() || null;
       const response = await api<{ run_id: string }>(workspaceId, "/api/query", {
         method: "POST",
-        body: JSON.stringify({ question: text, session_id: chat.session_id }),
+        body: JSON.stringify({ question: text, session_id: chat.session_id, user_name: userName }),
       });
       const started = Date.now() / 1000;
       const turn: Turn = {
-        question: text, run_id: response.run_id, status: "queued", answer: null, error: null,
+        question: text, user_name: userName, run_id: response.run_id, status: "queued",
+        answer: null, answer_draft: null, error: null,
         created_at: started, updated_at: started,
         prompt_tokens: 0, completion_tokens: 0, total_tokens: 0, context: null,
       };
@@ -210,6 +266,14 @@ export default function App() {
             </li>
           ))}
         </ul>
+        <label className="display-name">
+          <span>Your name (optional)</span>
+          <input value={displayName} maxLength={60} autoComplete="name" placeholder="User"
+            onChange={(event) => {
+              setDisplayName(event.target.value);
+              localStorage.setItem(displayNameKey, event.target.value);
+            }} />
+        </label>
       </aside>
       <div className="chat-main">
         <header className="chat-header">
@@ -226,26 +290,24 @@ export default function App() {
           <>
             <section className="chat-thread" aria-label="Messages" aria-busy={loading}>
               {!turns.length && <p className="chat-empty">{loading ? "Loading conversations…" : "Ask a question about the college database."}</p>}
-              {turns.map((turn) => (
-                <article className="chat-turn" key={turn.run_id}>
-                  <p className="user-message">{turn.question}</p>
-                  <div className="assistant-message">
-                    {turn.answer && <p className="answer-text">{turn.answer}</p>}
-                    {turn.error && <p className="notice error">{turn.error}</p>}
-                    {!terminalStatuses.has(turn.status) && <p role="status">Working on your question…</p>}
-                    {turn.status === "completed" && !turn.answer && <p>This earlier run has results in Graph View.</p>}
-                  </div>
-                </article>
-              ))}
+              {turns.map((turn) => <ChatTurn key={turn.run_id} turn={turn} />)}
               <div ref={threadEnd} />
             </section>
             <form className="chat-composer" onSubmit={(event) => void submit(event)}>
               <label htmlFor="question">Ask the database</label>
               <textarea id="question" maxLength={1000} value={question}
                 onChange={(event) => setQuestion(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing) return;
+                  event.preventDefault();
+                  if (!event.repeat && !loading && !submitting && !workflowRunning && question.trim()) {
+                    event.currentTarget.form?.requestSubmit();
+                  }
+                }}
                 placeholder="How many employees are in each department?" required />
-              <button disabled={loading || submitting || workflowRunning || !question.trim()}>
-                {submitting ? "Sending…" : "Send message"}
+              <button type="submit" aria-keyshortcuts="Enter" title="Enter to send. Shift+Enter for a new line."
+                disabled={loading || submitting || workflowRunning || !question.trim()}>
+                {submitting ? "Sending…" : "Send message ↵"}
               </button>
             </form>
           </>

@@ -29,12 +29,14 @@ npm.cmd --prefix frontend run dev
 
 Open [Chat](http://127.0.0.1:5173/). Try **How many students are enrolled in each program?**, then **Which of those programs has the highest average GPA?**. Use **Graph View** to inspect SQL, returned rows, retries, timings, and token counts for either turn. If Vite reports `ECONNREFUSED 127.0.0.1:8000`, check that FastAPI is running on port 8000.
 
+Press **Enter** to send a question and **Shift+Enter** for a new line. In Graph View, hover over or select **Read SQLite schema** to see the compact schema snapshot prepared for that request.
+
 ## What the project does
 
 The app turns a question about a sample college database into a validated, read-only SQLite query. Chat returns a plain-language answer based on the query results. Graph View shows how the request traveled through the system. The sample database has 300 students with 10 student columns and related departments, courses, enrollments, and employees.
 
 - `data/college.db` contains the college data. Application queries open it read-only.
-- `data/state.db` stores conversations, run events, telemetry, the SQL cache, and chat embeddings.
+- `data/state.db` stores conversations, run events, telemetry, SQL and answer caches, and chat embeddings.
 - The browser workspace ID scopes saved chats and retrieval. This is a local demo with an anonymous workspace ID.
 
 ## Workflow
@@ -49,12 +51,13 @@ flowchart TD
     semantic["Local vector similarity"]
     context["Rank and fit context"]
     schema["Read SQLite schema"]
-    cache{"Exact SQL cache hit?"}
+    cache{"Matching SQL cache entry?"}
     sqlAgent["Generate and evaluate SQL"]
     validate{"SQL passes checks?"}
     retry{"Retry budget remains?"}
     savedSql["Cache validated SQL"]
     execute["Execute read-only SQL"]
+    answerCache{"Matching cached answer?"}
     answerAgent["Write grounded answer"]
     result(["Answer and trace"])
     failure(["Report last error"])
@@ -70,24 +73,41 @@ flowchart TD
     validate -->|"Rejected"| retry
     retry -->|"Yes"| sqlAgent
     retry -->|"No"| failure
-    validate -->|"Passed"| savedSql --> execute --> answerAgent --> result
+    validate -->|"Passed"| savedSql --> execute --> answerCache
+    answerCache -->|"Same results"| result
+    answerCache -->|"Miss or changed rows"| answerAgent --> result
     answerAgent -->|"Retries exhausted"| failure
 ```
 
 FastAPI creates the tracked run and streams events to React. LangGraph controls schema loading, cache lookup, SQL generation, validation, and retries. The surrounding Python pipeline loads memory, executes validated SQL, and invokes the answer agent for chat requests. The direct query API can return SQL and rows without an answer-generation call.
 
-SQL checks combine parsing, live schema resolution, and read-only policy. SQLite also enforces a read-only connection, an authorizer, a time limit, and a row limit. A cache hit still passes validation and executes against current data.
+Chat messages show the sender and local timestamp. Set an optional display name in the sidebar. Groq answers stream into the chat as text arrives. Cached and locally formatted answers appear progressively without another model call.
+
+SQL checks combine parsing, live schema resolution, and read-only policy. SQLite also enforces a read-only connection, an authorizer, a time limit, and a row limit. A cache hit still passes validation and executes against current data. Exact repeats and recognized equivalent count questions can reuse an answer across chats in the same workspace when the relevant context, schema, SQL, and complete results match. For example, “How many employees are in each department?” and “Staff count per department” share a cache entry. The answer agent formats these department counts directly from the returned rows, including the unit. A data change produces a fresh answer.
 
 ## Hybrid conversation memory
 
-Each saved turn is a single retrieval record. Its question is the search text, with its SQL and answer attached as context. The app preserves the full transcript and sends only the records that fit the configured token budget.
+Each saved turn is a single retrieval record. Its question is the search text, with relevant SQL attached as context. The app preserves the full transcript. Each model request receives distinct, relevant context within the conversation budget.
 
-1. Load recent turns from the current conversation to resolve references such as “those students” or “the same program”.
+1. Select relevant recent turns and anchor follow-ups such as “those students” to the preceding topic.
 2. Search up to 300 recent successful turns in the same browser workspace. Keyword overlap captures explicit terms and exact repeats. Local embeddings capture similar meaning when the wording differs.
-3. Fuse the two rankings using reciprocal rank fusion and prioritize exact repeats. Add up to three distinct examples alongside recent history.
-4. Give the retrieved context to both LLM roles. Past answers help interpret the question, while fresh rows are the evidence for database facts.
+3. Fuse the two rankings and add up to three useful examples. Omit repeated questions, duplicate SQL, and suspicious stored turns.
+4. Package the question, schema, and selected context as JSON data under a fixed system prompt. The answer agent uses fresh rows for facts and prior questions for references.
 
-FastEmbed creates one vector per saved question on the local machine. The first semantic search may download the public embedding model. SQLite keeps the vectors and backfills them in batches as older chats are searched. If the model is disabled or unavailable, the app continues with keyword search. Similar questions supply context, and exact SQL cache matches can skip generation.
+The API rejects obvious prompt-control instructions and API keys in submitted questions. Both model calls redact flagged values from their structured inputs. SQLite validation and read-only execution enforce the query policy separately.
+
+FastEmbed creates one vector per saved question on the local machine. `data/embedding_models/` caches the downloaded model files. Retrieval runs in `workflows/memory_retrieval.py` and reads vectors and turns from `data/state.db`. If the local model is disabled or unavailable, the app uses keyword search.
+
+### How the app reduces LLM cost
+
+| Component | How it reduces cost |
+| --- | --- |
+| Query cache | A matching SQL entry skips SQL generation. A matching answer entry also skips answer generation after fresh rows are verified. |
+| Conversational memory | Retains the facts and references needed to understand follow-up questions without reconstructing the entire chat. |
+| Hybrid retrieval | Selects relevant prior turns by keyword and semantic similarity and removes duplicate information before building the prompt. |
+| Embeddings | Local vectors help find paraphrases. Saved vectors are reused without an external embedding API call. |
+
+Reading the live schema is a local SQLite operation. **Cache reuse requires equivalent intent.** A keyword or embedding match supplies context to the model. Filters, date ranges, and contextual follow-ups retain their own query meaning even when similar words appear in memory.
 
 ## Agents and orchestration
 
@@ -144,7 +164,7 @@ src/text_to_sql/
 | `QUERY_REQUESTS_PER_MINUTE` | `12` | Accepted requests per minute per backend process |
 | `QUERY_TIMEOUT_SECONDS` | `5` | SQLite query timeout |
 | `MAX_RESULT_ROWS` | `200` | Maximum rows returned per query |
-| `QUERY_CACHE_TTL_SECONDS` | `86400` | SQL cache lifetime in seconds. Use `0` to disable it. |
+| `QUERY_CACHE_TTL_SECONDS` | `86400` | SQL and answer cache lifetime in seconds. Use `0` to disable both. |
 | `CORS_ORIGINS` | Local Vite origins | Allowed frontend origins |
 
 ## Checks

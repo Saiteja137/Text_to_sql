@@ -41,6 +41,13 @@ class TrackingAgent:
                 (self.run_id, json.dumps(asdict(call)), time.time()),
             )
 
+    def publish_answer_draft(self, draft: str | None) -> None:
+        with closing(sqlite3.connect(self.store_path)) as connection, connection:
+            connection.execute(
+                "UPDATE workflow_runs SET answer_draft = ?, updated_at = ? WHERE run_id = ?",
+                (draft, time.time(), self.run_id),
+            )
+
     def record(
         self,
         stage: str,
@@ -88,6 +95,7 @@ class TrackingAgent:
                     sql = COALESCE(?, sql),
                     results_json = COALESCE(?, results_json),
                     answer = COALESCE(?, answer),
+                    answer_draft = CASE WHEN ? THEN NULL ELSE answer_draft END,
                     context_json = COALESCE(?, context_json),
                     error = CASE WHEN ? = 'failed' THEN ? ELSE error END
                 WHERE run_id = ?
@@ -104,6 +112,7 @@ class TrackingAgent:
                         else None
                     ),
                     (metadata or {}).get("answer"),
+                    terminal,
                     json.dumps(metadata["context"]) if "context" in (metadata or {}) else None,
                     status,
                     detail[:2000],
@@ -127,6 +136,7 @@ def initialize_tracking_store(store_path: Path) -> None:
                 sql TEXT,
                 results_json TEXT,
                 answer TEXT,
+                answer_draft TEXT,
                 context_json TEXT,
                 prompt_tokens INTEGER,
                 completion_tokens INTEGER,
@@ -154,6 +164,8 @@ def initialize_tracking_store(store_path: Path) -> None:
             connection.execute("ALTER TABLE workflow_runs ADD COLUMN results_json TEXT")
         if "answer" not in columns:
             connection.execute("ALTER TABLE workflow_runs ADD COLUMN answer TEXT")
+        if "answer_draft" not in columns:
+            connection.execute("ALTER TABLE workflow_runs ADD COLUMN answer_draft TEXT")
         if "context_json" not in columns:
             connection.execute("ALTER TABLE workflow_runs ADD COLUMN context_json TEXT")
         for column in ("prompt_tokens", "completion_tokens", "total_tokens"):
@@ -162,7 +174,8 @@ def initialize_tracking_store(store_path: Path) -> None:
 
 
 def create_tracking_run(
-    store_path: Path, run_id: str, *, conversation: tuple[str, str, str] | None = None
+    store_path: Path, run_id: str, *, conversation: tuple[str, str, str] | None = None,
+    user_name: str | None = None,
 ) -> None:
     now = time.time()
     with closing(sqlite3.connect(store_path)) as connection, connection:
@@ -183,7 +196,7 @@ def create_tracking_run(
         )
         if conversation is not None:
             session_id, workspace_id, question = conversation
-            append_turn(connection, session_id, workspace_id, run_id, question)
+            append_turn(connection, session_id, workspace_id, run_id, question, user_name)
 
 
 def get_tracking_run(store_path: Path, run_id: str) -> dict[str, Any] | None:
@@ -216,6 +229,7 @@ def get_tracking_run(store_path: Path, run_id: str) -> dict[str, Any] | None:
         "sql": row["sql"],
         "results": json.loads(row["results_json"]) if row["results_json"] else None,
         "answer": row["answer"],
+        "answer_draft": row["answer_draft"],
         "error": row["error"],
         "events": [
             {

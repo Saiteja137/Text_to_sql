@@ -14,7 +14,6 @@ from struct import pack, unpack
 class MemoryTurn:
     question: str
     sql: str | None
-    answer: str | None
 
 
 @dataclass(frozen=True)
@@ -39,7 +38,7 @@ def initialize_memory_store(path: Path) -> None:
 def recent_turns(path: Path, workspace_id: str, session_id: str, run_id: str) -> Generator[MemoryTurn, None, None]:
     with closing(sqlite3.connect(path)) as db:
         rows = db.execute("""
-            SELECT t.question, CASE WHEN r.status = 'completed' THEN r.sql END, r.answer
+            SELECT t.question, CASE WHEN r.status = 'completed' THEN r.sql END
             FROM chat_turns t JOIN chat_sessions s USING (session_id) JOIN workflow_runs r USING (run_id)
             WHERE s.workspace_id = ? AND t.session_id = ? AND t.run_id != ?
             ORDER BY t.turn_id DESC
@@ -53,15 +52,15 @@ def load_memory_candidates(
 ) -> list[MemoryCandidate]:
     with closing(sqlite3.connect(path)) as db:
         rows = db.execute("""
-            SELECT t.turn_id, t.question, r.sql, r.answer, e.embedding
+            SELECT t.turn_id, t.question, r.sql, e.embedding
             FROM chat_turns t JOIN chat_sessions s USING (session_id) JOIN workflow_runs r USING (run_id)
             LEFT JOIN chat_embeddings e ON e.turn_id = t.turn_id AND e.model = ?
             WHERE s.workspace_id = ? AND t.run_id != ? AND r.status = 'completed' AND r.sql IS NOT NULL
             ORDER BY t.turn_id DESC LIMIT ?
         """, (model, workspace_id, run_id, limit))
         return [
-            MemoryCandidate(turn_id, MemoryTurn(question, sql, answer), _decode(embedding))
-            for turn_id, question, sql, answer, embedding in rows
+            MemoryCandidate(turn_id, MemoryTurn(question, sql), _decode(embedding))
+            for turn_id, question, sql, embedding in rows
         ]
 
 

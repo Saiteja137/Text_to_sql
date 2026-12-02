@@ -73,6 +73,11 @@ button:disabled { opacity: .5; cursor: not-allowed; }
 .assistant-message { justify-self: start; width: fit-content; max-width: 100%; min-width: 0; background: var(--surface); border: 1px solid var(--border); }
 .assistant-message p { margin: 8px 0; font-size: 14px; }
 .assistant-message .answer-text { white-space: pre-wrap; line-height: 1.65; }
+.user-message p { margin: 8px 0 0; }
+.message-header { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; font-size: 12px; }
+.message-header time, .display-name span { color: var(--muted); font-size: 11px; }
+.display-name { display: grid; gap: 6px; margin-top: 16px; font-size: 12px; }
+.display-name input { width: 100%; padding: 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface); color: inherit; font: inherit; }
 .chat-composer { position: sticky; bottom: 0; padding: 13px 0; background: #080d0b; }
 .chat-composer label::before { content: "> "; color: var(--green); }
 .chat-composer button { margin-top: 8px; background: var(--green); color: #102217; font-weight: 700; }

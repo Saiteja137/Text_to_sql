@@ -7,7 +7,7 @@ from unittest.mock import patch
 import httpx
 from groq import APIStatusError
 
-from text_to_sql.storage.database import get_schema
+from text_to_sql.storage.database import read_schema
 from text_to_sql.workflows.langgraph_workflow import GenerationError, run_sql_workflow
 from text_to_sql.agents.groq_client import GroqClient
 from text_to_sql.observability.tracking import TrackingAgent, create_tracking_run, get_tracking_run
@@ -87,10 +87,19 @@ class LangGraphWorkflowTests(DatabaseTestCase):
         self.assertEqual((system["role"], user["role"]), ("system", "user"))
         self.assertIn("exactly one SELECT query", system["content"])
         self.assertEqual(system, original["messages"][0])
-        self.assertIn(question, user["content"])
-        self.assertIn(get_schema(self.database_path), user["content"])
-        self.assertIn(rejected_sql, user["content"])
-        self.assertIn("Schema validation failed: no such table: missing_table", user["content"])
+        payload = json.loads(user["content"])
+        self.assertEqual(payload["question"], question)
+        schema = read_schema(self.database_path)
+        self.assertEqual(payload["schema"], schema.prompt)
+        self.assertLess(len(schema.prompt), len(schema.full))
+        run = get_tracking_run(self.state_path, run_id)
+        assert run is not None
+        schema_event = next(
+            event for event in run["events"] if event["stage"] == "schema" and event["status"] == "completed"
+        )
+        self.assertEqual(schema_event["metadata"]["schema"], schema.prompt)
+        self.assertEqual(payload["previous_sql"], rejected_sql)
+        self.assertIn("Schema validation failed: no such table: missing_table", payload["validation_error"])
         self.assertEqual(retry["model"], "openai/gpt-oss-120b")
         self.assertEqual(retry["reasoning_effort"], "medium")
         self.assertEqual(retry["max_completion_tokens"], 2048)

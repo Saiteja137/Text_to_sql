@@ -12,9 +12,37 @@ from .groq_client import (
     retry_delay_seconds,
 )
 from ..observability.tracking import TrackingAgent
+from ..validation.prompt_safety import scrub_prompt_data
 
 MAX_EVIDENCE_ROWS = 40
 MAX_ROW_BYTES = 12_000
+COMPACT_JSON = {"ensure_ascii": False, "separators": (",", ":")}
+
+
+def grouped_count_answer(results: dict[str, Any], *, employee_department_report: bool) -> str | None:
+    """Render supported count results directly from SQLite evidence."""
+    rows = results["rows"]
+    columns = [str(column).casefold() for column in results["columns"]]
+    if (
+        results["truncated"] or not rows or len(columns) != 2
+        or any(type(count) is not int or count < 0 for _, count in rows)
+        or scrub_prompt_data(rows) != rows
+    ):
+        return None
+    if employee_department_report and columns[0] in {"department", "department_name"} and all(
+        isinstance(name, str) for name, _ in rows
+    ):
+        heading, unit = "Here is the employee count for each department.", "employee"
+    elif columns == ["enrollment_year", "student_count"] and all(type(year) is int for year, _ in rows):
+        heading, unit = "The student counts by enrollment year are shown below.", "student"
+    else:
+        return None
+    lines = [f"- {label}: {count} {unit if count == 1 else unit + 's'}" for label, count in rows]
+    return heading + "\n\n" + "\n".join(lines)
+
+
+def _question_excerpt(turn: dict[str, Any]) -> dict[str, str]:
+    return {"question": turn["question"][:350]}
 
 
 def build_answer_evidence(
@@ -25,23 +53,34 @@ def build_answer_evidence(
     included = []
     remaining = MAX_ROW_BYTES
     for row in rows[:MAX_EVIDENCE_ROWS]:
-        size = len(json.dumps(row, ensure_ascii=False).encode("utf-8")) + 2
+        size = len(json.dumps(row, **COMPACT_JSON).encode("utf-8")) + 1
         if size > remaining:
             break
         included.append(row)
         remaining -= size
     partial = results["truncated"] or len(included) < len(rows)
-    evidence = json.dumps({
+    payload = {
         "question": question,
         "executed_sql": sql,
         "columns": results["columns"],
         "rows": included,
         "rows_returned_by_app": len(rows),
         "results_are_partial": partial,
-        "conversation_history": json.loads(conversation_history or "[]"),
-        "relevant_past_turns": json.loads(memory_examples or "[]"),
-    }, ensure_ascii=False)
-    return evidence, partial
+    }
+    if conversation_history:
+        payload["conversation_history"] = [
+            _question_excerpt(turn) for turn in json.loads(conversation_history)[-2:]
+        ]
+    if memory_examples:
+        payload["relevant_past_turns"] = [
+            _question_excerpt(turn) for turn in json.loads(memory_examples)[:1]
+        ]
+    safe_payload = scrub_prompt_data(payload)
+    if safe_payload != payload:
+        partial = True
+        safe_payload["results_are_partial"] = True
+        safe_payload["context_values_omitted"] = True
+    return json.dumps(safe_payload, **COMPACT_JSON), partial
 
 
 def generate_answer(
@@ -53,9 +92,18 @@ def generate_answer(
         question, sql, results, conversation_history=conversation_history, memory_examples=memory_examples,
     )
     for attempt in range(1, max_attempts + 1):
+        last_published = float("-inf")
+
+        def publish(draft: str) -> None:
+            nonlocal last_published
+            now = time.monotonic()
+            if now - last_published >= 0.08:
+                tracker.publish_answer_draft(draft)
+                last_published = now
+
         tracker.record("answer", "running", f"Writing an answer from the query results (attempt {attempt}).")
         try:
-            answer = client.answer_question(evidence)
+            answer = client.answer_question(evidence, on_text=publish)
         except RetryableGroqError as exc:
             delay = retry_delay_seconds(exc, attempt)
             if attempt == max_attempts or delay > MAX_RETRY_WAIT_SECONDS:
@@ -63,6 +111,7 @@ def generate_answer(
                     f"Could not write an answer after {attempt} attempt(s). {exc} "
                     "The query results are available in Graph View."
                 ) from exc
+            tracker.publish_answer_draft(None)
             tracker.record("answer", "retrying", f"{exc} Retrying the answer in {delay:g} seconds.")
             time.sleep(delay)
         except GroqClientError as exc:

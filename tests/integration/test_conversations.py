@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import json
+import sqlite3
+import time
+from contextlib import closing
 from unittest.mock import patch
 
 from fastapi.testclient import TestClient
@@ -13,6 +16,76 @@ from tests.support import DatabaseTestCase, FakeGroq
 
 
 class ConversationTests(DatabaseTestCase):
+    def test_department_paraphrases_reuse_both_stages_and_refresh_when_rows_change(self) -> None:
+        app = create_app({
+            "DATABASE_PATH": self.database_path,
+            "STATE_DB_PATH": self.state_path,
+            "QUERY_CACHE_TTL_SECONDS": 3600,
+            "MEMORY_EMBEDDINGS_ENABLED": False,
+        })
+        question = "how many employtees are in each department?"
+        sql = """
+            SELECT d.department_name, COUNT(e.employee_id) AS employee_count
+            FROM departments d LEFT JOIN employees e USING (department_id)
+            GROUP BY d.department_id, d.department_name ORDER BY d.department_id
+        """.strip()
+        client = FakeGroq([
+            "SELECT COUNT(*) FROM students", sql, "SELECT course_name FROM courses",
+            "SELECT COUNT(*) FROM employees WHERE department_id = 1",
+        ])
+        with patch("text_to_sql.workflows.query_pipeline.GroqClient", return_value=client), TestClient(
+            app, headers={"X-Workspace-Id": "e" * 32},
+        ) as web:
+            session = web.post("/api/sessions").json()["session_id"]
+
+            def ask(text: str, chat: str = session) -> dict:
+                response = web.post("/api/query", json={"session_id": chat, "question": text})
+                self.assertEqual(response.status_code, 202, response.text)
+                run_id = response.json()["run_id"]
+                web.get(f"/api/runs/{run_id}/events")
+                run = web.get(f"/api/runs/{run_id}").json()
+                self.assertEqual(run["status"], "completed")
+                return run
+
+            ask("Count students")
+            original = ask(question)
+            repeated = ask(question)
+            other_chat = web.post("/api/sessions").json()["session_id"]
+            paraphrase = ask("How many staff members does each department have?", other_chat)
+            self.assertEqual(client.call_count, 2)
+            self.assertEqual(len(client.answer_requests), 1)
+            self.assertEqual(repeated["answer"], original["answer"])
+            self.assertEqual(paraphrase["answer"], original["answer"])
+            for line in (
+                "Artificial Intelligence: 3 employees", "Computer Science: 3 employees",
+                "Mathematics: 2 employees", "Business: 1 employee", "Student Services: 1 employee",
+            ):
+                self.assertIn(line, original["answer"])
+            self.assertTrue(any(event["metadata"].get("cache_hit") for event in repeated["events"]))
+            for indicator in ("repeated_question", "cache_hit", "answer_cache_hit"):
+                self.assertTrue(any(event["metadata"].get(indicator) for event in paraphrase["events"]))
+
+            with closing(sqlite3.connect(self.database_path)) as db, db:
+                db.execute("UPDATE employees SET department_id = 2 WHERE employee_id = 1")
+            refreshed = ask("Staff count per department", other_chat)
+            self.assertEqual(client.call_count, 2)
+            self.assertEqual(len(client.answer_requests), 1)
+            self.assertIn("Artificial Intelligence: 2 employees", refreshed["answer"])
+            self.assertIn("Computer Science: 4 employees", refreshed["answer"])
+            self.assertNotEqual(refreshed["results"]["rows"], original["results"]["rows"])
+            self.assertFalse(any(event["metadata"].get("answer_cache_hit") for event in refreshed["events"]))
+
+            ask("List courses")
+            later = ask(question)
+            self.assertEqual(client.call_count, 3)
+            self.assertEqual(len(client.answer_requests), 2)
+            self.assertEqual(later["answer"], refreshed["answer"])
+            self.assertTrue(any(event["metadata"].get("answer_cache_hit") for event in later["events"]))
+            filtered = ask("How many employees are in the Artificial Intelligence department?", other_chat)
+            self.assertEqual(filtered["results"]["rows"], [[2]])
+            self.assertEqual(client.call_count, 4)
+            self.assertFalse(any(event["metadata"].get("cache_hit") for event in filtered["events"]))
+
     def test_token_usage_is_saved_per_model_call_and_conversation_turn(self) -> None:
         app = create_app({"DATABASE_PATH": self.database_path, "STATE_DB_PATH": self.state_path})
         client = FakeGroq(["SELECT COUNT(*) FROM employees"])
@@ -24,9 +97,11 @@ class ConversationTests(DatabaseTestCase):
                 on_usage(ModelCall("generate_and_evaluate", 0.25, 40, 10, 50))
                 return generate(*prompt)
 
-            def answer_with_usage(evidence):
+            def answer_with_usage(evidence, *, on_text):
+                on_text("There are")
+                time.sleep(0.5)
                 on_usage(ModelCall("answer_question", 0.5, 35, 5, 40))
-                return answer(evidence)
+                return answer(evidence, on_text=on_text)
 
             client.generate_and_evaluate = generate_with_usage
             client.answer_question = answer_with_usage
@@ -37,10 +112,16 @@ class ConversationTests(DatabaseTestCase):
             TestClient(app, headers={"X-Workspace-Id": "d" * 32}) as web,
         ):
             session_id = web.post("/api/sessions").json()["session_id"]
-            run_id = web.post("/api/query", json={"session_id": session_id, "question": "Count employees"}).json()["run_id"]
-            web.get(f"/api/runs/{run_id}/events")
+            run_id = web.post("/api/query", json={
+                "session_id": session_id, "question": "Count employees", "user_name": " Maya ",
+            }).json()["run_id"]
+            events = web.get(f"/api/runs/{run_id}/events").text
+            snapshots = [json.loads(line[6:]) for line in events.splitlines() if line.startswith("data: ")]
+            self.assertTrue(any(item["answer_draft"] == "There are" and item["answer"] is None for item in snapshots))
+            self.assertIsNone(snapshots[-1]["answer_draft"])
             run = web.get(f"/api/runs/{run_id}").json()
             turn = web.get(f"/api/sessions/{session_id}").json()["turns"][0]
+            self.assertEqual(turn["user_name"], "Maya")
             for result in (run, turn):
                 self.assertEqual((result["prompt_tokens"], result["completion_tokens"], result["total_tokens"]), (75, 15, 90))
                 self.assertGreaterEqual(result["updated_at"], result["created_at"])
@@ -75,7 +156,7 @@ class ConversationTests(DatabaseTestCase):
         }
         workspace = {"X-Workspace-Id": "a" * 32}
         other_workspace = {"X-Workspace-Id": "b" * 32}
-        client = FakeGroq(["SELECT COUNT(*) FROM employees"] * 3)
+        client = FakeGroq(["SELECT COUNT(*) FROM employees"] * 4)
         with (
             patch("text_to_sql.workflows.query_pipeline.GroqClient", return_value=client),
             TestClient(create_app(settings), headers=workspace) as web,
@@ -111,7 +192,8 @@ class ConversationTests(DatabaseTestCase):
                 event["metadata"].get("cache_hit") for event in repeated["events"]
             ))
             self.assertEqual(client.call_count, 1)
-            self.assertEqual(len(client.answer_requests), 2)
+            self.assertEqual(len(client.answer_requests), 1)
+            self.assertTrue(any(event["metadata"].get("answer_cache_hit") for event in repeated["events"]))
 
             second = new_chat()
             ask(second, "Count employees by department")
@@ -128,6 +210,18 @@ class ConversationTests(DatabaseTestCase):
             )
             self.assertEqual(web.get(f"/api/sessions/{second}", headers=other_workspace).status_code, 404)
             self.assertEqual(web.get("/api/sessions", headers=other_workspace).json(), [])
+            other_chat = web.post("/api/sessions", headers=other_workspace).json()["session_id"]
+            response = web.post(
+                "/api/query", headers=other_workspace,
+                json={"session_id": other_chat, "question": "Count employees"},
+            )
+            self.assertEqual(response.status_code, 202, response.text)
+            other_run_id = response.json()["run_id"]
+            web.get(f"/api/runs/{other_run_id}/events")
+            other_run = web.get(f"/api/runs/{other_run_id}").json()
+            self.assertEqual(other_run["status"], "completed")
+            self.assertFalse(any(event["metadata"].get("answer_cache_hit") for event in other_run["events"]))
+            self.assertEqual((client.call_count, len(client.answer_requests)), (4, 4))
 
         with TestClient(create_app(settings), headers=workspace) as reopened:
             conversation = reopened.get(f"/api/sessions/{second}").json()

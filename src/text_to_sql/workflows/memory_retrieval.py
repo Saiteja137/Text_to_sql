@@ -14,6 +14,8 @@ from pathlib import Path
 
 from ..agents.embeddings import EMBEDDING_MODEL, MemoryEmbedder, get_memory_embedder
 from ..storage.memory import MemoryCandidate, MemoryTurn, load_memory_candidates, recent_turns, save_embeddings
+from ..validation.prompt_safety import is_suspicious
+from .question_intent import count_intent
 
 logger = logging.getLogger(__name__)
 MAX_EXAMPLES = 3
@@ -22,6 +24,10 @@ KEYWORD_STOP_WORDS = frozenset({
     "a", "an", "the", "and", "for", "with", "what", "show", "from", "many",
     "how", "is", "are", "give", "please", "list", "me", "of", "in", "to",
 })
+CONTEXT_REFERENCE = re.compile(
+    r"^(?:and|also|what about)\b|\b(?:it|they|them|this|that|those|these|same|previous|earlier|above|again|instead|more)\b",
+    re.IGNORECASE,
+)
 
 
 @dataclass(frozen=True)
@@ -30,6 +36,7 @@ class MemoryContext:
     examples: str
     mode: str
     repeated_question: bool
+    equivalent_questions: tuple[str, ...] = ()
 
 
 def _normalize(question: str) -> str:
@@ -42,6 +49,12 @@ def _terms(question: str) -> set[str]:
         word.removesuffix("s") if len(word) > 3 and not word.endswith("ss") else word
         for word in words if word not in KEYWORD_STOP_WORDS
     }
+
+
+def _keyword_score(terms: set[str], question: str) -> float:
+    other = _terms(question)
+    union = terms | other
+    return len(terms & other) / len(union) if union else 0.0
 
 
 def _cosine(left: Sequence[float], right: Sequence[float]) -> float:
@@ -62,9 +75,7 @@ def rank_examples(
     semantic = []
     for candidate in candidates:
         normalized = _normalize(candidate.turn.question)
-        words = _terms(candidate.turn.question)
-        union = terms | words
-        keyword_score = len(terms & words) / len(union) if union else 0.0
+        keyword_score = _keyword_score(terms, candidate.turn.question)
         if normalized == exact or keyword_score >= 0.20:
             lexical.append((1.0 if normalized == exact else keyword_score, candidate.turn_id))
         vector = vectors.get(candidate.turn_id)
@@ -110,16 +121,48 @@ def retrieve_memory(
     path: Path, workspace_id: str, session_id: str, run_id: str, question: str,
     *, max_tokens: int, count_tokens: Callable[[str], int], semantic_enabled: bool = True,
 ) -> MemoryContext:
+    key = _normalize(question)
+    intent = count_intent(question)
+    terms = _terms(question)
+    needs_anchor = bool(CONTEXT_REFERENCE.search(question))
+    repeated = False
+
+    def matches(turn: MemoryTurn) -> bool:
+        return _normalize(turn.question) == key or (intent is not None and count_intent(turn.question) == intent)
+
+    def relevant_recent(turns: Iterable[MemoryTurn]) -> Iterable[MemoryTurn]:
+        nonlocal repeated
+        anchor = needs_anchor
+        for turn in turns:
+            if matches(turn):
+                repeated = True
+                continue
+            if not _safe_turn(turn):
+                continue
+            if anchor or _keyword_score(terms, turn.question) >= 0.20:
+                yield turn
+                anchor = False
+
     recent_args = (path, workspace_id, session_id, run_id)
     with closing(recent_turns(*recent_args)) as recent:
-        history = _fit_memory(recent, max_tokens, count_tokens, oldest_first=True)
-    previous = {_normalize(item["question"]) for item in json.loads(history or "[]")}
-    saved = load_memory_candidates(path, workspace_id, run_id, EMBEDDING_MODEL)
-    key = _normalize(question)
-    repeated = key in previous or any(_normalize(item.turn.question) == key for item in saved)
-    candidates = [item for item in saved if _normalize(item.turn.question) not in previous]
+        history = _fit_memory(relevant_recent(recent), max_tokens, count_tokens, oldest_first=True)
+    selected = json.loads(history or "[]")
+    previous = {_normalize(item["question"]) for item in selected} | {key}
+    previous_sql = {item["sql"] for item in selected if item["sql"]}
+    saved = [
+        item for item in load_memory_candidates(path, workspace_id, run_id, EMBEDDING_MODEL)
+        if _safe_turn(item.turn)
+    ]
+    equivalent = tuple(dict.fromkeys(item.turn.question for item in saved if matches(item.turn)))
+    repeated = repeated or bool(equivalent)
+    candidates = [
+        item for item in saved
+        if not matches(item.turn)
+        and _normalize(item.turn.question) not in previous and _sql_excerpt(item.turn.sql) not in previous_sql
+    ]
     if not candidates:
-        return MemoryContext(history, "", "recent" if history else "none", repeated)
+        mode = "recent" if history else "match" if repeated else "none"
+        return MemoryContext(history, "", mode, repeated, equivalent)
 
     embedder = get_memory_embedder(path.parent / "embedding_models") if semantic_enabled else None
     query_vector, vectors = _semantic_vectors(path, embedder, question, candidates) if embedder else (None, {})
@@ -127,18 +170,25 @@ def retrieve_memory(
     ranked = rank_examples(question, candidates, vectors, query_vector)
     distinct = []
     for turn in ranked:
-        key = _normalize(turn.question)
-        if key not in previous:
+        normalized = _normalize(turn.question)
+        sql = _sql_excerpt(turn.sql)
+        if normalized not in previous and sql not in previous_sql:
             distinct.append(turn)
-            previous.add(key)
+            previous.add(normalized)
+            if sql:
+                previous_sql.add(sql)
             if len(distinct) == MAX_EXAMPLES:
                 break
-    examples = _fit_memory(distinct, max_tokens // 3, count_tokens)
-    remaining = max_tokens - count_tokens(examples)
-    if count_tokens(history) > remaining:
-        with closing(recent_turns(*recent_args)) as recent:
-            history = _fit_memory(recent, remaining, count_tokens, oldest_first=True)
-    return MemoryContext(history, examples, mode, repeated)
+    examples = _fit_memory(distinct, max_tokens - count_tokens(history), count_tokens)
+    return MemoryContext(history, examples, mode, repeated, equivalent)
+
+
+def _sql_excerpt(sql: str | None) -> str | None:
+    return sql[:1500] if sql else None
+
+
+def _safe_turn(turn: MemoryTurn) -> bool:
+    return not is_suspicious(turn.question) and not (turn.sql and is_suspicious(turn.sql))
 
 
 def _fit_memory(
@@ -146,11 +196,16 @@ def _fit_memory(
     *, oldest_first: bool = False,
 ) -> str:
     entries = []
+    seen_questions: set[str] = set()
+    seen_sql: set[str] = set()
     for turn in turns:
+        normalized = _normalize(turn.question)
+        sql = _sql_excerpt(turn.sql)
+        if normalized in seen_questions or sql in seen_sql:
+            continue
         entry = json.dumps({
             "question": turn.question,
-            "sql": turn.sql[:1500] if turn.sql else None,
-            **({"answer": turn.answer[:600]} if turn.answer else {}),
+            "sql": sql,
         }, ensure_ascii=False, separators=(",", ":"))
         candidate = [entry, *entries] if oldest_first else [*entries, entry]
         if count_tokens("[" + ",".join(candidate) + "]") > budget:
@@ -158,4 +213,7 @@ def _fit_memory(
                 break
             continue
         entries = candidate
+        seen_questions.add(normalized)
+        if sql:
+            seen_sql.add(sql)
     return "[" + ",".join(entries) + "]" if entries else ""

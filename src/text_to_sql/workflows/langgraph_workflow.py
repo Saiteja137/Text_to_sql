@@ -11,15 +11,16 @@ from langgraph.graph import END, StateGraph
 from ..agents.groq_client import (
     MAX_RETRY_WAIT_SECONDS, GroqClient, GroqClientError, RetryableGroqError, retry_delay_seconds,
 )
-from ..storage.database import get_schema
+from ..storage.database import read_schema
 from ..observability.tracking import TrackingAgent
-from ..storage.query_cache import cache_sql, get_cached_sql
+from ..storage.query_cache import cache_sql, get_cached_sql, get_repeated_sql
 from ..validation.sql_safety import SqlValidationError, ValidationStage, validate_read_only_sql
 
 
 class WorkflowState(TypedDict):
     question: str
     schema: str
+    prompt_schema: str
     attempts: int
     sql: str
     feedback: str
@@ -49,18 +50,22 @@ def run_sql_workflow(
     cache_store_path: Path | None = None,
     cache_model: str = "",
     cache_ttl_seconds: int = 0,
+    cache_question: str | None = None,
+    equivalent_questions: tuple[str, ...] = (),
+    repeated_sql: str | None = None,
     conversation_history: str = "",
     memory_examples: str = "",
 ) -> tuple[str, int, str]:
     if not 1 <= max_attempts <= 3:
         raise ValueError("The SQL workflow supports 1 to 3 attempts.")
     path = Path(database_path)
+    cache_question = cache_question or question
 
     def load_schema(_: WorkflowState) -> dict[str, str]:
         started = time.monotonic()
         tracker.record("schema", "running", "Reading tables, columns, and relationships.")
         try:
-            schema = get_schema(path)
+            schema = read_schema(path)
         except (OSError, RuntimeError, sqlite3.Error) as exc:
             elapsed = time.monotonic() - started
             logger.error("Database schema retrieval failed elapsed_seconds=%.1f error=%s", elapsed, exc)
@@ -70,22 +75,29 @@ def run_sql_workflow(
         logger.info(
             "Database schema retrieved successfully elapsed_seconds=%.1f schema_characters=%s",
             elapsed,
-            len(schema),
+            len(schema.prompt),
         )
         tracker.record(
             "schema",
             "completed",
-            f"Database schema retrieved successfully ({len(schema)} characters).",
+            f"Prepared the SQLite schema snapshot ({len(schema.prompt)} characters).",
+            metadata={"schema": schema.prompt},
         )
-        return {"schema": schema}
+        return {"schema": schema.full, "prompt_schema": schema.prompt}
 
     def generate(state: WorkflowState) -> dict[str, object]:
         attempt = state["attempts"] + 1
         if attempt == 1 and cache_store_path is not None and cache_ttl_seconds > 0:
             tracker.record("cache", "running", "Looking up SQL for this question and schema.")
-            cached_sql = get_cached_sql(
-                cache_store_path, state["question"], state["schema"], cache_model
-            )
+            cached_sql = None
+            for lookup_question in dict.fromkeys((cache_question, *equivalent_questions)):
+                cached_sql = get_cached_sql(cache_store_path, lookup_question, state["schema"], cache_model)
+                if cached_sql is not None:
+                    break
+            if cached_sql is None and repeated_sql is not None:
+                cached_sql = get_repeated_sql(
+                    cache_store_path, state["question"], state["schema"], cache_model, repeated_sql,
+                )
             if cached_sql is not None:
                 tracker.record(
                     "cache",
@@ -115,7 +127,7 @@ def run_sql_workflow(
         started = time.monotonic()
         try:
             generated = client.generate_and_evaluate(
-                state["question"], state["schema"], state["sql"], state["feedback"],
+                state["question"], state["prompt_schema"], state["sql"], state["feedback"],
                 conversation_history, memory_examples,
             )
         except RetryableGroqError as exc:
@@ -248,7 +260,7 @@ def run_sql_workflow(
         ):
             cache_sql(
                 cache_store_path,
-                state["question"],
+                cache_question,
                 state["schema"],
                 cache_model,
                 state["sql"],
@@ -292,6 +304,7 @@ def run_sql_workflow(
     initial_state: WorkflowState = {
         "question": question,
         "schema": "",
+        "prompt_schema": "",
         "attempts": 0,
         "sql": "",
         "feedback": "",

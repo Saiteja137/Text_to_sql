@@ -61,7 +61,7 @@ export type WorkflowEvent = {
   attempt: number | null;
   created_at: number;
   metadata?: {
-    check?: string; cache_hit?: boolean; sql?: string;
+    check?: string; cache_hit?: boolean; sql?: string; schema?: string;
     operation?: string; prompt_tokens?: number; completion_tokens?: number; total_tokens?: number;
     elapsed_seconds?: number;
   };
@@ -234,10 +234,11 @@ export function WorkflowDiagram({ run, starting, cacheEnabled }: {
     (sql, event) => event.stage === "generation" ? event.metadata?.sql ?? sql : sql, undefined,
   );
   const cached = stages.get("cache")?.event.metadata?.sql;
+  const schema = stages.get("schema")?.event.metadata?.schema;
 
   function artifact(stage: Stage, preview: boolean) {
-    const sql = stage === "generation" ? generated : stage === "cache" ? cached : undefined;
-    if (sql) return <pre className="flow-sql">{sql}</pre>;
+    const text = stage === "schema" ? schema : stage === "generation" ? generated : stage === "cache" ? cached : undefined;
+    if (text) return <pre className="flow-sql">{text}</pre>;
     if (stage === "execution" && run?.results) return <ResultsTable results={run.results} preview={preview} />;
     return null;
   }
@@ -262,7 +263,7 @@ export function WorkflowDiagram({ run, starting, cacheEnabled }: {
         </button>
         {preview && (
           <div className="flow-popover">
-            <strong>{stage === "execution" ? "Query results" : stage === "cache" ? "Cached SQL" : "Generated SQL"}</strong>
+            <strong>{stage === "schema" ? "SQLite schema snapshot" : stage === "execution" ? "Query results" : stage === "cache" ? "Cached SQL" : "Generated SQL"}</strong>
             {preview}
           </div>
         )}
@@ -312,6 +313,9 @@ export function WorkflowDiagram({ run, starting, cacheEnabled }: {
           <p className="flow-rejection">Last rejection · {inspectedActivity.lastRejection}</p>
         )}
         {stillWaiting && inspected === active && <p>Still waiting at this stage.</p>}
+        {inspected === "schema" && inspectedActivity?.event.status === "completed" && !schema && (
+          <p>This earlier request has no recorded schema snapshot.</p>
+        )}
         {inspected && artifact(inspected, false)}
       </div>
     </>
