@@ -1,9 +1,9 @@
 import json
 import unittest
 
-from text_to_sql.agents.chat_context import context_counter, utf8_size
-from text_to_sql.storage.memory import MemoryTurn
-from text_to_sql.workflows.memory_retrieval import _fit_memory
+from src.agents.chat_context import context_counter, utf8_size
+from src.storage.memory import MemoryTurn
+from src.workflows.memory_retrieval import _fit_memory
 
 
 class ChatContextTests(unittest.TestCase):

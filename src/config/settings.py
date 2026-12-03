@@ -8,7 +8,7 @@ from typing import Any
 
 from dotenv import load_dotenv
 
-PROJECT_ROOT = Path(__file__).resolve().parents[3]
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
 Settings = dict[str, Any]
 
 
@@ -26,13 +26,6 @@ def _float_setting(name: str, default: float, minimum: float, maximum: float) ->
     return value
 
 
-def _boolean_setting(name: str, default: str) -> bool:
-    value = os.getenv(name, default).strip().lower()
-    if value not in {"true", "false"}:
-        raise ValueError(f"{name} must be true or false.")
-    return value == "true"
-
-
 def load_settings(overrides: Settings | None = None) -> Settings:
     load_dotenv(PROJECT_ROOT / ".env")
 
@@ -43,13 +36,14 @@ def load_settings(overrides: Settings | None = None) -> Settings:
     settings: Settings = {
         "DATABASE_PATH": configured_path("DATABASE_PATH", "data/college.db"),
         "STATE_DB_PATH": configured_path("STATE_DB_PATH", "data/state.db"),
+        "SEMANTIC_MODEL_PATH": configured_path("SEMANTIC_MODEL_PATH", "data/semantic_models"),
+        "SEMANTIC_RETRIEVAL_ENABLED": os.getenv("SEMANTIC_RETRIEVAL_ENABLED", "true").lower() == "true",
         "GROQ_API_KEY": os.getenv("GROQ_API_KEY", ""),
         "GROQ_MODEL": os.getenv("GROQ_MODEL", "openai/gpt-oss-120b"),
         "GROQ_TIMEOUT_SECONDS": _float_setting("GROQ_TIMEOUT_SECONDS", 120, 1, 120),
         "MAX_GENERATION_ATTEMPTS": _integer_setting("MAX_GENERATION_ATTEMPTS", 3, 1, 3),
         "QUERY_REQUESTS_PER_MINUTE": _integer_setting("QUERY_REQUESTS_PER_MINUTE", 12, 1, 600),
         "CHAT_CONTEXT_MAX_TOKENS": _integer_setting("CHAT_CONTEXT_MAX_TOKENS", 4096, 256, 32768),
-        "MEMORY_EMBEDDINGS_ENABLED": _boolean_setting("MEMORY_EMBEDDINGS_ENABLED", "true"),
         "QUERY_TIMEOUT_SECONDS": _float_setting("QUERY_TIMEOUT_SECONDS", 5, 0.1, 60),
         "MAX_RESULT_ROWS": _integer_setting("MAX_RESULT_ROWS", 200, 1, 5000),
         "QUERY_CACHE_TTL_SECONDS": _integer_setting("QUERY_CACHE_TTL_SECONDS", 86400, 0, 2592000),

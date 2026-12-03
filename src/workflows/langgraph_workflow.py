@@ -11,29 +11,36 @@ from langgraph.graph import END, StateGraph
 from ..agents.groq_client import (
     MAX_RETRY_WAIT_SECONDS, GroqClient, GroqClientError, RetryableGroqError, retry_delay_seconds,
 )
-from ..storage.database import read_schema
+from ..storage.database import read_schema, schema_cache_identity
 from ..observability.tracking import TrackingAgent
-from ..storage.query_cache import cache_sql, get_cached_sql, get_repeated_sql
+from ..storage.query_cache import cache_sql, get_cached_sql
+from ..validation.prompt_safety import is_suspicious
 from ..validation.sql_safety import SqlValidationError, ValidationStage, validate_read_only_sql
 
 
 class WorkflowState(TypedDict):
     question: str
-    schema: str
+    schema_identity: str
     prompt_schema: str
     attempts: int
     sql: str
     feedback: str
     validation_error: str
     relevant: bool
+    unsupported: bool
     exhausted: bool
     cache_hit: bool
+    matched_cache_question: str
     model_error: str
     retry_delay: float
 
 
 class GenerationError(RuntimeError):
     pass
+
+
+class UnsupportedQuestion(GenerationError):
+    """The model identified a request that the database cannot answer."""
 
 
 logger = logging.getLogger(__name__)
@@ -52,9 +59,9 @@ def run_sql_workflow(
     cache_ttl_seconds: int = 0,
     cache_question: str | None = None,
     equivalent_questions: tuple[str, ...] = (),
-    repeated_sql: str | None = None,
     conversation_history: str = "",
     memory_examples: str = "",
+    question_cache_context: str = "",
 ) -> tuple[str, int, str]:
     if not 1 <= max_attempts <= 3:
         raise ValueError("The SQL workflow supports 1 to 3 attempts.")
@@ -83,38 +90,32 @@ def run_sql_workflow(
             f"Prepared the SQLite schema snapshot ({len(schema.prompt)} characters).",
             metadata={"schema": schema.prompt},
         )
-        return {"schema": schema.full, "prompt_schema": schema.prompt}
+        return {"prompt_schema": schema.prompt}
+
+    def lookup_cache(_: WorkflowState) -> dict[str, object]:
+        if cache_store_path is None or cache_ttl_seconds <= 0:
+            return {}
+        tracker.record("cache", "running", "Checking exact and verified equivalent questions against the current database catalog.")
+        identity = schema_cache_identity(path, query_timeout_seconds)
+        cached_sql = None
+        for candidate in dict.fromkeys((cache_question, *equivalent_questions)):
+            cached_sql = get_cached_sql(cache_store_path, candidate, identity, cache_model)
+            if cached_sql is not None:
+                break
+        if cached_sql is None:
+            tracker.record("cache", "completed", "No live SQL cache entry matched this question, conversation scope, and database catalog.")
+            return {"schema_identity": identity}
+        if is_suspicious(cached_sql):
+            tracker.record("cache", "completed", "Cached SQL failed the output safety check. Generating fresh SQL.")
+            return {"schema_identity": identity}
+        tracker.record(
+            "cache", "completed", "Found validated SQL for the question. Checking it against the live database.",
+            metadata={"sql": cached_sql, "cache_hit": True},
+        )
+        return {"schema_identity": identity, "sql": cached_sql, "relevant": True, "cache_hit": True, "matched_cache_question": candidate}
 
     def generate(state: WorkflowState) -> dict[str, object]:
         attempt = state["attempts"] + 1
-        if attempt == 1 and cache_store_path is not None and cache_ttl_seconds > 0:
-            tracker.record("cache", "running", "Looking up SQL for this question and schema.")
-            cached_sql = None
-            for lookup_question in dict.fromkeys((cache_question, *equivalent_questions)):
-                cached_sql = get_cached_sql(cache_store_path, lookup_question, state["schema"], cache_model)
-                if cached_sql is not None:
-                    break
-            if cached_sql is None and repeated_sql is not None:
-                cached_sql = get_repeated_sql(
-                    cache_store_path, state["question"], state["schema"], cache_model, repeated_sql,
-                )
-            if cached_sql is not None:
-                tracker.record(
-                    "cache",
-                    "completed",
-                    "Reused validated SQL from the query cache.",
-                    attempt=attempt,
-                    metadata={"sql": cached_sql, "cache_hit": True},
-                )
-                return {
-                    "sql": cached_sql,
-                    "attempts": attempt,
-                    "relevant": True,
-                    "feedback": "",
-                    "validation_error": "",
-                    "cache_hit": True,
-                }
-            tracker.record("cache", "completed", "No cached SQL matched this question and schema.")
         logger.info(
             "Starting combined SQL generation and relevance check attempt=%s", attempt
         )
@@ -128,7 +129,7 @@ def run_sql_workflow(
         try:
             generated = client.generate_and_evaluate(
                 state["question"], state["prompt_schema"], state["sql"], state["feedback"],
-                conversation_history, memory_examples,
+                conversation_history, memory_examples, question_cache_context,
             )
         except RetryableGroqError as exc:
             delay = retry_delay_seconds(exc, attempt)
@@ -172,16 +173,19 @@ def run_sql_workflow(
             if generated.relevant
             else "The request is not answerable from this schema."
         )
+        unsupported = not generated.relevant and not generated.sql.strip()
         tracker.record(
             "evaluation",
-            "completed" if generated.relevant else "retrying",
+            "completed" if generated.relevant or unsupported else "retrying",
             evaluation_reason,
             attempt=attempt,
+            metadata={"unsupported_question": unsupported},
         )
         return {
             "sql": generated.sql,
             "attempts": attempt,
             "relevant": generated.relevant,
+            "unsupported": unsupported,
             "feedback": "" if generated.relevant else evaluation_reason,
             "validation_error": "",
             "cache_hit": False,
@@ -256,12 +260,12 @@ def run_sql_workflow(
         if (
             cache_store_path is not None
             and cache_ttl_seconds > 0
-            and not state["cache_hit"]
+            and (not state["cache_hit"] or state["matched_cache_question"] != cache_question)
         ):
             cache_sql(
                 cache_store_path,
                 cache_question,
-                state["schema"],
+                state["schema_identity"],
                 cache_model,
                 state["sql"],
                 cache_ttl_seconds,
@@ -276,42 +280,50 @@ def run_sql_workflow(
         return {}
 
     def after_generation(state: WorkflowState) -> str:
+        if state["unsupported"]:
+            return "unsupported"
         if state["model_error"]:
             return "retry"
         return "validate" if state["relevant"] or state["sql"] else "retry"
 
     def after_validation(state: WorkflowState) -> str:
-        return "finish" if state["relevant"] and not state["validation_error"] else "retry"
+        if state["relevant"] and not state["validation_error"]:
+            return "finish"
+        return "load_schema" if state["cache_hit"] else "retry"
 
     def after_retry(state: WorkflowState) -> str:
         return "end" if state["exhausted"] else "generate"
 
     graph = StateGraph(WorkflowState)
+    graph.add_node("lookup_cache", lookup_cache)
     graph.add_node("load_schema", load_schema)
     graph.add_node("generate", generate)
     graph.add_node("validate", validate)
     graph.add_node("retry", retry_or_finish)
     graph.add_node("finish", finish)
-    graph.set_entry_point("load_schema")
+    graph.set_entry_point("lookup_cache")
+    graph.add_conditional_edges("lookup_cache", lambda state: "validate" if state["cache_hit"] else "load_schema", ["validate", "load_schema"])
     graph.add_edge("load_schema", "generate")
     graph.add_conditional_edges(
-        "generate", after_generation, {"validate": "validate", "retry": "retry"}
+        "generate", after_generation, {"validate": "validate", "retry": "retry", "unsupported": END}
     )
-    graph.add_conditional_edges("validate", after_validation, {"retry": "retry", "finish": "finish"})
+    graph.add_conditional_edges("validate", after_validation, {"retry": "retry", "finish": "finish", "load_schema": "load_schema"})
     graph.add_conditional_edges("retry", after_retry, {"generate": "generate", "end": END})
     graph.add_edge("finish", END)
 
     initial_state: WorkflowState = {
         "question": question,
-        "schema": "",
+        "schema_identity": "",
         "prompt_schema": "",
         "attempts": 0,
         "sql": "",
         "feedback": "",
         "validation_error": "",
         "relevant": False,
+        "unsupported": False,
         "exhausted": False,
         "cache_hit": False,
+        "matched_cache_question": "",
         "model_error": "",
         "retry_delay": 0,
     }
@@ -320,6 +332,8 @@ def run_sql_workflow(
     except GroqClientError as exc:
         logger.error("LangGraph workflow could not complete its Groq request: %s", exc)
         raise
+    if state["unsupported"]:
+        raise UnsupportedQuestion("The request cannot be answered using the college database.")
     if not state["relevant"] or state["exhausted"]:
         attempts = state["attempts"]
         attempt_label = "attempt" if attempts == 1 else "attempts"
@@ -330,4 +344,4 @@ def run_sql_workflow(
         )
         tracker.record("workflow", "failed", message, attempt=attempts)
         raise GenerationError(message)
-    return state["sql"], state["attempts"], state["schema"]
+    return state["sql"], state["attempts"], state["schema_identity"]

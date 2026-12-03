@@ -144,6 +144,15 @@ def _schema_name(name: str) -> str:
     return name if name.isidentifier() else '"' + name.replace('"', '""') + '"'
 
 
+def schema_cache_identity(path: Path, timeout_seconds: float) -> str:
+    """Identify the configured database and its current catalog without building a schema prompt."""
+    with closing(connect_readonly(path, timeout_seconds)) as connection:
+        definitions = connection.execute("""
+            SELECT type, name, sql FROM sqlite_schema WHERE sql IS NOT NULL ORDER BY type, name
+        """)
+        return repr((str(path.resolve()), [tuple(row) for row in definitions]))
+
+
 def read_schema(path: Path) -> SchemaSnapshot:
     connection = connect_readonly(path)
     try:

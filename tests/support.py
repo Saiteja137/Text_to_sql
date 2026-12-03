@@ -2,12 +2,13 @@ from __future__ import annotations
 
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
-from text_to_sql.storage.database import initialize_database
-from text_to_sql.agents.groq_client import GeneratedQuery
-from text_to_sql.observability.tracking import initialize_tracking_store
-from text_to_sql.storage.query_cache import initialize_query_cache
+from src.storage.database import initialize_database
+from src.agents.groq_client import GeneratedQuery
+from src.observability.tracking import initialize_tracking_store
+from src.storage.query_cache import initialize_query_cache
 
 
 class FakeGroq:
@@ -29,6 +30,10 @@ class FakeGroq:
 
 class DatabaseTestCase(unittest.TestCase):
     def setUp(self) -> None:
+        # Ordinary tests are offline. The semantic suite explicitly enables real local models.
+        self.semantic_environment = patch.dict("os.environ", {"SEMANTIC_RETRIEVAL_ENABLED": "false"})
+        self.semantic_environment.start()
+        self.addCleanup(self.semantic_environment.stop)
         self.temp_dir = tempfile.TemporaryDirectory()
         self.root = Path(self.temp_dir.name)
         self.database_path = self.root / "college.db"

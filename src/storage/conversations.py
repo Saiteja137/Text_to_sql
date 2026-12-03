@@ -6,17 +6,8 @@ import json
 import sqlite3
 import time
 from contextlib import closing
-from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
 from uuid import uuid4
-
-
-@dataclass(frozen=True)
-class PreviousResponse:
-    sql: str
-    results: dict[str, Any] | None
-    answer: str | None
 
 
 def initialize_conversations(path: Path) -> None:
@@ -34,15 +25,11 @@ def initialize_conversations(path: Path) -> None:
                 turn_id INTEGER PRIMARY KEY,
                 session_id TEXT NOT NULL REFERENCES chat_sessions(session_id),
                 run_id TEXT NOT NULL UNIQUE REFERENCES workflow_runs(run_id),
-                question TEXT NOT NULL,
-                user_name TEXT
+                question TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS chat_turns_session
                 ON chat_turns(session_id, turn_id);
         """)
-        columns = {row[1] for row in connection.execute("PRAGMA table_info(chat_turns)")}
-        if "user_name" not in columns:
-            connection.execute("ALTER TABLE chat_turns ADD COLUMN user_name TEXT")
 
 
 def create_session(path: Path, workspace_id: str) -> dict:
@@ -67,7 +54,6 @@ def list_sessions(path: Path, workspace_id: str) -> list[dict]:
 
 def append_turn(
     connection: sqlite3.Connection, session_id: str, workspace_id: str, run_id: str, question: str,
-    user_name: str | None = None,
 ) -> None:
     words = " ".join(question.split())
     title = words if len(words) <= 52 else words[:51].rstrip() + "…"
@@ -82,8 +68,8 @@ def append_turn(
     if not updated.rowcount:
         raise LookupError("Conversation not found.")
     connection.execute(
-        "INSERT INTO chat_turns (session_id, run_id, question, user_name) VALUES (?, ?, ?, ?)",
-        (session_id, run_id, question, user_name),
+        "INSERT INTO chat_turns (session_id, run_id, question) VALUES (?, ?, ?)",
+        (session_id, run_id, question),
     )
 
 
@@ -98,7 +84,7 @@ def get_conversation(path: Path, workspace_id: str, session_id: str) -> dict | N
         if session is None:
             return None
         turns = connection.execute(
-            """SELECT t.question, t.user_name, r.run_id, r.status, r.sql, r.error, r.results_json, r.answer, r.answer_draft,
+            """SELECT t.question, r.run_id, r.status, r.sql, r.error, r.results_json, r.answer, r.answer_draft,
                       r.created_at, r.updated_at, r.prompt_tokens, r.completion_tokens, r.total_tokens,
                       r.context_json
                FROM chat_turns t JOIN workflow_runs r USING (run_id)
@@ -114,25 +100,3 @@ def get_conversation(path: Path, workspace_id: str, session_id: str) -> dict | N
             message["context"] = json.loads(context) if context else None
             messages.append(message)
     return {**dict(session), "turns": messages}
-
-
-def get_previous_repeat(
-    path: Path, workspace_id: str, session_id: str, run_id: str, question: str, ttl_seconds: int,
-) -> PreviousResponse | None:
-    """Return the immediately preceding completed turn when its question matches exactly."""
-    with closing(sqlite3.connect(path)) as connection:
-        row = connection.execute(
-            """SELECT t.question, r.status, r.sql, r.results_json, r.answer, r.updated_at
-               FROM chat_turns t JOIN chat_sessions s USING (session_id)
-               JOIN workflow_runs r USING (run_id)
-               WHERE t.session_id = ? AND s.workspace_id = ?
-                 AND t.turn_id < (SELECT turn_id FROM chat_turns WHERE run_id = ?)
-               ORDER BY t.turn_id DESC LIMIT 1""",
-            (session_id, workspace_id, run_id),
-        ).fetchone()
-    if row is None:
-        return None
-    previous_question, status, sql, results, answer, updated_at = row
-    if previous_question != question or status != "completed" or not sql or time.time() - updated_at >= ttl_seconds:
-        return None
-    return PreviousResponse(sql, json.loads(results) if results else None, answer)

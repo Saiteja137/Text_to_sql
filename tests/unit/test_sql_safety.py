@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from text_to_sql.validation.sql_safety import SqlValidationError, validate_read_only_sql
+from src.validation.sql_safety import SqlValidationError, validate_read_only_sql
 
 from tests.support import DatabaseTestCase
 

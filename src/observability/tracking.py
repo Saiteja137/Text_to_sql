@@ -175,7 +175,6 @@ def initialize_tracking_store(store_path: Path) -> None:
 
 def create_tracking_run(
     store_path: Path, run_id: str, *, conversation: tuple[str, str, str] | None = None,
-    user_name: str | None = None,
 ) -> None:
     now = time.time()
     with closing(sqlite3.connect(store_path)) as connection, connection:
@@ -196,7 +195,7 @@ def create_tracking_run(
         )
         if conversation is not None:
             session_id, workspace_id, question = conversation
-            append_turn(connection, session_id, workspace_id, run_id, question, user_name)
+            append_turn(connection, session_id, workspace_id, run_id, question)
 
 
 def get_tracking_run(store_path: Path, run_id: str) -> dict[str, Any] | None:

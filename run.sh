@@ -20,7 +20,7 @@ if [[ ! -d "$ROOT_DIR/frontend/node_modules" ]]; then
   echo "Frontend dependencies are missing. Run: npm --prefix frontend install" >&2
   exit 1
 fi
-if ! "$PYTHON_BIN" -c "import fastapi, langgraph, groq, sqlglot, uvicorn" >/dev/null 2>&1; then
+if ! "$PYTHON_BIN" -c "import fastapi, langgraph, groq, sqlglot, uvicorn, yaml" >/dev/null 2>&1; then
   echo "Backend dependencies are missing. Install requirements.txt in the selected Python environment." >&2
   exit 1
 fi
@@ -38,7 +38,7 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-"$PYTHON_BIN" -m uvicorn --app-dir "$ROOT_DIR/src" text_to_sql.app:app \
+"$PYTHON_BIN" -m uvicorn src.app:app \
   --host 127.0.0.1 --port 8000 --no-access-log &
 backend_pid=$!
 

@@ -12,9 +12,9 @@ from .groq_client import (
     retry_delay_seconds,
 )
 from ..observability.tracking import TrackingAgent
-from ..validation.prompt_safety import scrub_prompt_data
+from ..validation.prompt_safety import is_safe_answer, scrub_prompt_data
 
-MAX_EVIDENCE_ROWS = 40
+ANSWER_CACHE_VERSION = "answer-style-v4"
 MAX_ROW_BYTES = 12_000
 COMPACT_JSON = {"ensure_ascii": False, "separators": (",", ":")}
 
@@ -23,6 +23,9 @@ def grouped_count_answer(results: dict[str, Any], *, employee_department_report:
     """Render supported count results directly from SQLite evidence."""
     rows = results["rows"]
     columns = [str(column).casefold() for column in results["columns"]]
+    if employee_department_report and columns == ["department_id", "department_name", "employee_count"]:
+        rows = [row[1:] for row in rows]
+        columns = columns[1:]
     if (
         results["truncated"] or not rows or len(columns) != 2
         or any(type(count) is not int or count < 0 for _, count in rows)
@@ -38,7 +41,8 @@ def grouped_count_answer(results: dict[str, Any], *, employee_department_report:
     else:
         return None
     lines = [f"- {label}: {count} {unit if count == 1 else unit + 's'}" for label, count in rows]
-    return heading + "\n\n" + "\n".join(lines)
+    answer = heading + "\n\n" + "\n".join(lines)
+    return answer if is_safe_answer(answer) else None
 
 
 def _question_excerpt(turn: dict[str, Any]) -> dict[str, str]:
@@ -52,7 +56,7 @@ def build_answer_evidence(
     rows = results["rows"]
     included = []
     remaining = MAX_ROW_BYTES
-    for row in rows[:MAX_EVIDENCE_ROWS]:
+    for row in rows:
         size = len(json.dumps(row, **COMPACT_JSON).encode("utf-8")) + 1
         if size > remaining:
             break
@@ -65,6 +69,8 @@ def build_answer_evidence(
         "columns": results["columns"],
         "rows": included,
         "rows_returned_by_app": len(rows),
+        "rows_in_evidence": len(included),
+        "database_row_limit_reached": results["truncated"],
         "results_are_partial": partial,
     }
     if conversation_history:
@@ -77,9 +83,11 @@ def build_answer_evidence(
         ]
     safe_payload = scrub_prompt_data(payload)
     if safe_payload != payload:
-        partial = True
-        safe_payload["results_are_partial"] = True
         safe_payload["context_values_omitted"] = True
+        if safe_payload["rows"] != included or safe_payload["columns"] != results["columns"]:
+            partial = True
+            safe_payload["results_are_partial"] = True
+            safe_payload["result_values_omitted"] = True
     return json.dumps(safe_payload, **COMPACT_JSON), partial
 
 
@@ -118,7 +126,15 @@ def generate_answer(
             raise GroqClientError(f"Could not write an answer. {exc} The query results are available in Graph View.") from exc
         else:
             if partial:
-                answer += "\n\nThis answer is based on a limited view of the query results."
+                coverage = json.loads(evidence)
+                included = coverage["rows_in_evidence"]
+                returned = coverage["rows_returned_by_app"]
+                if included < returned:
+                    answer += f"\n\nShowing {included} of {returned} available entries. See Graph View for the rest."
+                if coverage["database_row_limit_reached"]:
+                    answer += "\n\nThere are more entries than can be shown here. Narrow your question for a complete list."
+                if coverage.get("result_values_omitted"):
+                    answer += "\n\nSafety checks omitted some result values."
             tracker.record("answer", "completed", "The answer was generated from the available query results.")
             return answer
     raise ValueError("The answer agent requires at least one attempt.")

@@ -1,16 +1,18 @@
 from __future__ import annotations
 
 import json
+import sqlite3
+from contextlib import closing
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import httpx
 from groq import APIStatusError
 
-from text_to_sql.storage.database import read_schema
-from text_to_sql.workflows.langgraph_workflow import GenerationError, run_sql_workflow
-from text_to_sql.agents.groq_client import GroqClient
-from text_to_sql.observability.tracking import TrackingAgent, create_tracking_run, get_tracking_run
+from src.storage.database import read_schema
+from src.workflows.langgraph_workflow import GenerationError, run_sql_workflow
+from src.agents.groq_client import GroqClient
+from src.observability.tracking import TrackingAgent, create_tracking_run, get_tracking_run
 
 from tests.support import DatabaseTestCase, FakeGroq
 
@@ -39,8 +41,8 @@ class LangGraphWorkflowTests(DatabaseTestCase):
             "Rate limited", response=response, body={"code": "rate_limit_exceeded"},
         )
         with (
-            patch("text_to_sql.agents.groq_client.Groq") as sdk,
-            patch("text_to_sql.workflows.langgraph_workflow.time.sleep") as wait,
+            patch("src.agents.groq_client.Groq") as sdk,
+            patch("src.workflows.langgraph_workflow.time.sleep") as wait,
         ):
             request = sdk.return_value.chat.completions.create
             request.side_effect = [
@@ -69,7 +71,7 @@ class LangGraphWorkflowTests(DatabaseTestCase):
         rejected_sql = "SELECT COUNT(*) FROM missing_table"
         corrected_sql = "SELECT COUNT(*) FROM employees"
 
-        with patch("text_to_sql.agents.groq_client.Groq") as sdk:
+        with patch("src.agents.groq_client.Groq") as sdk:
             request = sdk.return_value.chat.completions.create
             request.side_effect = [completion(rejected_sql), completion(corrected_sql)]
             sql, attempts, _ = run_sql_workflow(
@@ -107,7 +109,7 @@ class LangGraphWorkflowTests(DatabaseTestCase):
         self.assertFalse(retry["stream"])
 
     def test_workflow_reuses_cached_sql_without_model_call(self) -> None:
-        client = FakeGroq(["SELECT COUNT(*) FROM employees"])
+        client = FakeGroq(["SELECT COUNT(*) FROM employees", "SELECT COUNT(*) FROM employees"])
         common = {
             "question": "How many employees are there?",
             "database_path": str(self.database_path),
@@ -128,7 +130,18 @@ class LangGraphWorkflowTests(DatabaseTestCase):
         self.assertEqual(client.call_count, 1)
         run = get_tracking_run(self.state_path, "second")
         assert run is not None
-        self.assertTrue(any(event["stage"] == "cache" for event in run["events"]))
+        self.assertTrue(any(event["metadata"].get("cache_hit") for event in run["events"]))
+        self.assertFalse(any(event["stage"] == "schema" for event in run["events"]))
+
+        with closing(sqlite3.connect(self.database_path)) as database, database:
+            database.execute("ALTER TABLE employees ADD COLUMN office TEXT")
+        create_tracking_run(self.state_path, "third")
+        run_sql_workflow(tracker=TrackingAgent(self.state_path, "third"), **common)  # type: ignore[arg-type]
+        rebuilt = get_tracking_run(self.state_path, "third")
+        assert rebuilt is not None
+        stages = [event["stage"] for event in rebuilt["events"]]
+        self.assertLess(stages.index("cache"), stages.index("schema"))
+        self.assertEqual(client.call_count, 2)
 
     def test_workflow_stops_after_three_invalid_attempts(self) -> None:
         create_tracking_run(self.state_path, "retry")

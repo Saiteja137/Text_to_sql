@@ -6,7 +6,7 @@ import unittest
 from contextlib import closing
 from pathlib import Path
 
-from text_to_sql.storage.database import SCHEMA_SQL, execute_read_only, initialize_database
+from src.storage.database import SCHEMA_SQL, execute_read_only, initialize_database
 
 
 class CollegeDatabaseTests(unittest.TestCase):

@@ -12,14 +12,13 @@ type Answer = RunMetrics & {
   error: string | null;
 };
 
-type Turn = Answer & { question: string; user_name: string | null };
+type Turn = Answer & { question: string };
 type Session = { session_id: string; title: string; updated_at: number };
 type Conversation = Session & { turns: Turn[] };
 type WorkflowRun = Answer & WorkflowSnapshot;
 
 const terminalStatuses = new Set(["completed", "failed"]);
 const messageTime = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "medium" });
-const displayNameKey = "college-data.display-name";
 
 function MessageHeader({ sender, timestamp }: { sender: string; timestamp?: number }) {
   const date = timestamp === undefined ? null : new Date(timestamp * 1000);
@@ -28,6 +27,17 @@ function MessageHeader({ sender, timestamp }: { sender: string; timestamp?: numb
       <strong>{sender}</strong>
       {date && <time dateTime={date.toISOString()}>{messageTime.format(date)}</time>}
     </header>
+  );
+}
+
+function AnswerText({ text }: { text: string }) {
+  const parts = text.split(/(\*\*[^*\r\n]+\*\*)/);
+  return (
+    <p className="answer-text">
+      {parts.map((part, index) => index % 2 === 1
+        ? <strong key={index}>{part.slice(2, -2)}</strong>
+        : part)}
+    </p>
   );
 }
 
@@ -57,12 +67,12 @@ function ChatTurn({ turn }: { turn: Turn }) {
   return (
     <article className="chat-turn">
       <div className="user-message">
-        <MessageHeader sender={turn.user_name || "User"} timestamp={turn.created_at} />
+        <MessageHeader sender="User" timestamp={turn.created_at} />
         <p>{turn.question}</p>
       </div>
       <div className="assistant-message">
         <MessageHeader sender="Student Assistant" timestamp={pending ? undefined : turn.updated_at} />
-        {text && <p className="answer-text">{text}</p>}
+        {text && <AnswerText text={text} />}
         {turn.error && <p className="notice error">{turn.error}</p>}
         {pending && !text && <p role="status">Working on your question…</p>}
         {turn.status === "completed" && !turn.answer && <p>This earlier run has results in Graph View.</p>}
@@ -88,8 +98,20 @@ async function api<T>(workspaceId: string, url: string, init?: RequestInit): Pro
     headers: { "Content-Type": "application/json", "X-Workspace-Id": workspaceId, ...init?.headers },
   });
   if (!response.ok) {
-    const body = await response.json().catch(() => ({}));
-    throw new Error(typeof body.detail === "string" ? body.detail : `Request failed (${response.status})`);
+    const body = await response.json().catch(() => null);
+    const detail = body?.detail;
+    if (typeof detail === "string") throw new Error(detail);
+    if (response.status === 422 && Array.isArray(detail)) {
+      const messages: string[] = [];
+      for (const issue of detail) {
+        const field = Array.isArray(issue?.loc) ? issue.loc.slice(1).join(".") : "";
+        if (typeof issue?.msg === "string") {
+          messages.push(field ? `${field}: ${issue.msg}` : issue.msg);
+        }
+      }
+      if (messages.length) throw new Error(messages.join(" "));
+    }
+    throw new Error(`Request failed (${response.status})`);
   }
   return (await response.json()) as T;
 }
@@ -106,7 +128,6 @@ function ViewIcon({ graph }: { graph: boolean }) {
 
 export default function App() {
   const [workspaceId] = useState(getWorkspaceId);
-  const [displayName, setDisplayName] = useState(() => localStorage.getItem(displayNameKey) ?? "");
   const [sessions, setSessions] = useState<Session[]>([]);
   const [conversation, setConversation] = useState<Conversation | null>(null);
   const [question, setQuestion] = useState("");
@@ -119,7 +140,8 @@ export default function App() {
   const [streamError, setStreamError] = useState("");
   const [loading, setLoading] = useState(true);
   const [submitting, setSubmitting] = useState(false);
-  const threadEnd = useRef<HTMLDivElement>(null);
+  const threadRef = useRef<HTMLElement>(null);
+  const messagesRef = useRef<HTMLDivElement>(null);
   const turns = conversation?.turns ?? [];
   const latestTurn = turns.at(-1);
   const pendingId = turns.find((turn) => !terminalStatuses.has(turn.status))?.run_id;
@@ -181,8 +203,29 @@ export default function App() {
   }, [runId, pendingId]);
 
   useEffect(() => {
-    if (view === "chat" && latestTurn) threadEnd.current?.scrollIntoView({ block: "nearest" });
-  }, [view, latestTurn?.run_id, latestTurn?.status, latestTurn?.answer_draft]);
+    const thread = threadRef.current;
+    const messages = messagesRef.current;
+    if (view !== "chat" || !thread || !messages) return;
+
+    let followLatest = true;
+    const scrollToLatest = () => {
+      if (followLatest) thread.scrollTop = thread.scrollHeight;
+    };
+    const updateFollow = () => {
+      followLatest = thread.scrollHeight - thread.clientHeight - thread.scrollTop <= 24;
+    };
+    scrollToLatest();
+    thread.addEventListener("scroll", updateFollow, { passive: true });
+
+    // Follow streaming and animated replies while the reader stays near the bottom.
+    const observer = new ResizeObserver(scrollToLatest);
+    observer.observe(thread);
+    observer.observe(messages);
+    return () => {
+      observer.disconnect();
+      thread.removeEventListener("scroll", updateFollow);
+    };
+  }, [view, conversation?.session_id, latestTurn?.run_id]);
 
   function clearView() {
     setQuestion("");
@@ -220,14 +263,13 @@ export default function App() {
         setConversation(chat);
         setSessions((current) => [session, ...current]);
       }
-      const userName = displayName.trim() || null;
       const response = await api<{ run_id: string }>(workspaceId, "/api/query", {
         method: "POST",
-        body: JSON.stringify({ question: text, session_id: chat.session_id, user_name: userName }),
+        body: JSON.stringify({ question: text, session_id: chat.session_id }),
       });
       const started = Date.now() / 1000;
       const turn: Turn = {
-        question: text, user_name: userName, run_id: response.run_id, status: "queued",
+        question: text, run_id: response.run_id, status: "queued",
         answer: null, answer_draft: null, error: null,
         created_at: started, updated_at: started,
         prompt_tokens: 0, completion_tokens: 0, total_tokens: 0, context: null,
@@ -255,8 +297,8 @@ export default function App() {
           clearView();
           setConversation(null);
         }}>＋ New chat</button>
-        <h2>Conversations</h2>
-        <ul className="chat-sessions">
+        <h2 id="sessions-heading">Conversations</h2>
+        <ul className="chat-sessions" aria-labelledby="sessions-heading" tabIndex={0}>
           {sessions.map((session) => (
             <li key={session.session_id}>
               <button aria-current={session.session_id === conversation?.session_id ? "true" : undefined}
@@ -266,14 +308,6 @@ export default function App() {
             </li>
           ))}
         </ul>
-        <label className="display-name">
-          <span>Your name (optional)</span>
-          <input value={displayName} maxLength={60} autoComplete="name" placeholder="User"
-            onChange={(event) => {
-              setDisplayName(event.target.value);
-              localStorage.setItem(displayNameKey, event.target.value);
-            }} />
-        </label>
       </aside>
       <div className="chat-main">
         <header className="chat-header">
@@ -288,10 +322,11 @@ export default function App() {
         {streamError && <div className="notice" role="status">{streamError}</div>}
         {view === "chat" ? (
           <>
-            <section className="chat-thread" aria-label="Messages" aria-busy={loading}>
-              {!turns.length && <p className="chat-empty">{loading ? "Loading conversations…" : "Ask a question about the college database."}</p>}
-              {turns.map((turn) => <ChatTurn key={turn.run_id} turn={turn} />)}
-              <div ref={threadEnd} />
+            <section ref={threadRef} className="chat-thread" aria-label="Messages" aria-busy={loading} tabIndex={0}>
+              <div ref={messagesRef} className="chat-messages">
+                {!turns.length && <p className="chat-empty">{loading ? "Loading conversations…" : "Ask a question about the college database."}</p>}
+                {turns.map((turn) => <ChatTurn key={turn.run_id} turn={turn} />)}
+              </div>
             </section>
             <form className="chat-composer" onSubmit={(event) => void submit(event)}>
               <label htmlFor="question">Ask the database</label>
@@ -312,7 +347,7 @@ export default function App() {
             </form>
           </>
         ) : (
-          <section className="panel chat-graph">
+          <section className="panel chat-graph" aria-label="Workflow graph" tabIndex={0}>
             {turns.length > 0 && (
               <label className="graph-picker">Question
                 <select value={runId} onChange={(event) => setRunId(event.target.value)}>

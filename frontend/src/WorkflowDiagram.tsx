@@ -4,9 +4,10 @@ import type { RunMetrics } from "./ChatMetrics";
 
 const labels = {
   queued: "Request received",
+  question_cache: "Match cached questions",
   memory: "Retrieve conversation memory",
   schema: "Read SQLite schema",
-  cache: "Look up cached SQL",
+  cache: "Check SQL cache",
   generation: "Generate SQL",
   evaluation: "Evaluate relevance",
   syntax: "Validate syntax",
@@ -23,7 +24,7 @@ type Stage = keyof typeof labels;
 type StageStatus = "running" | "completed" | "failed" | "retrying" | "waiting" | "skipped";
 
 const positions: Record<Stage, [number, number]> = {
-  queued: [24, 34], memory: [228, 34], schema: [432, 34], cache: [636, 34],
+  queued: [24, 34], question_cache: [228, 34], memory: [432, 34], cache: [636, 34], schema: [840, 34],
   retry: [24, 166], generation: [228, 166], evaluation: [432, 166],
   workflow: [24, 298], security: [228, 298], identifiers: [432, 298], syntax: [636, 298],
   execution: [24, 430], answer: [228, 430], response: [432, 430],
@@ -31,10 +32,11 @@ const positions: Record<Stage, [number, number]> = {
 
 type Wire = { from: Stage; to: Stage; path: string; branch?: "cache" | "retry" };
 const wires: Wire[] = [
-  { from: "queued", to: "memory", path: "M184 70 H228" },
-  { from: "memory", to: "schema", path: "M388 70 H432" },
-  { from: "schema", to: "cache", path: "M592 70 H636" },
-  { from: "cache", to: "generation", path: "M716 106 V133 H308 V166" },
+  { from: "queued", to: "question_cache", path: "M184 70 H228" },
+  { from: "question_cache", to: "memory", path: "M388 70 H432" },
+  { from: "memory", to: "cache", path: "M592 70 H636" },
+  { from: "cache", to: "schema", path: "M796 70 H840" },
+  { from: "schema", to: "generation", path: "M920 106 V133 H308 V166" },
   { from: "cache", to: "syntax", path: "M716 106 V298", branch: "cache" },
   { from: "generation", to: "evaluation", path: "M388 202 H432" },
   { from: "evaluation", to: "syntax", path: "M592 202 H620 V266 H678 V298" },
@@ -64,6 +66,10 @@ export type WorkflowEvent = {
     check?: string; cache_hit?: boolean; sql?: string; schema?: string;
     operation?: string; prompt_tokens?: number; completion_tokens?: number; total_tokens?: number;
     elapsed_seconds?: number;
+    recent_history_seconds?: number; long_term_retrieval_seconds?: number;
+    retrieval_method?: string;
+    candidates?: { question: string; semantic_score: number; keyword_score: number;
+      equivalence_score: number; accepted: boolean; reason: string }[];
   };
 };
 
@@ -213,6 +219,8 @@ export function WorkflowDiagram({ run, starting, cacheEnabled }: {
     && now - activeEvent.created_at >= 5;
   const inspected = selected ?? active;
   const inspectedActivity = inspected ? stages.get(inspected) : undefined;
+  const recentSeconds = inspectedActivity?.event.metadata?.recent_history_seconds;
+  const retrievalSeconds = inspectedActivity?.event.metadata?.long_term_retrieval_seconds;
   const inspectedOperation = inspected === "generation" ? "generate_and_evaluate"
     : inspected === "answer" ? "answer_question" : undefined;
   const modelCalls = inspectedOperation ? run?.events.filter(
@@ -245,8 +253,8 @@ export function WorkflowDiagram({ run, starting, cacheEnabled }: {
 
   function node(stage: Stage) {
     const entry = stages.get(stage);
-    const skipped = (stage === "cache" && cacheEnabled === false)
-      || ((stage === "generation" || stage === "evaluation") && cacheHit);
+    const skipped = ((stage === "cache" || stage === "question_cache") && cacheEnabled === false)
+      || ((stage === "schema" || stage === "generation" || stage === "evaluation") && cacheHit);
     const status = (entry?.event.status ?? (active === stage ? "running" : skipped ? "skipped" : "waiting")) as StageStatus;
     const duration = stage === "evaluation" && entry
       ? "Shared call"
@@ -279,7 +287,7 @@ export function WorkflowDiagram({ run, starting, cacheEnabled }: {
       </div>
       <div className="flow-viewport" role="region" aria-label="Scrollable workflow graph" tabIndex={0}>
         <div className="flow-canvas">
-          <svg className="flow-wires" viewBox="0 0 820 526" aria-hidden="true">
+          <svg className="flow-wires" viewBox="0 0 1024 526" aria-hidden="true">
             <defs>
               <marker id={markerId} markerWidth="6" markerHeight="6" refX="5" refY="3" orient="auto">
                 <path d="M0 0 6 3 0 6Z" fill="context-stroke" />
@@ -292,7 +300,7 @@ export function WorkflowDiagram({ run, starting, cacheEnabled }: {
                 data-traversed={traversed} data-live={live} markerEnd={`url(#${markerId})`} />;
             })}
             <text x="517" y="125">CACHE MISS</text>
-            <text x="727" y="147" data-selected={cacheHit}>CACHE HIT</text>
+            <text x="728" y="151" data-selected={cacheHit}>CACHE HIT</text>
             <text x="298" y="389">VALIDATION REJECTED</text>
           </svg>
           {(Object.keys(positions) as Stage[]).map(node)}
@@ -302,6 +310,21 @@ export function WorkflowDiagram({ run, starting, cacheEnabled }: {
         <strong>{inspected ? labels[inspected] : "Stage details"}</strong>
         <p>{inspectedActivity?.event.detail ?? (inspected ? "This stage has no activity for the selected question." : "Select a node to inspect its activity.")}</p>
         {inspectedActivity?.event.attempt && <p>Attempt {inspectedActivity.event.attempt}</p>}
+        {inspected === "memory" && recentSeconds != null && retrievalSeconds != null && (
+          <p>Recent history {formatTime(recentSeconds)} · Long-term retrieval {formatTime(retrievalSeconds)}</p>
+        )}
+        {(inspected === "question_cache" || inspected === "memory") && inspectedActivity?.event.metadata?.retrieval_method && (
+          <p>Retrieval: {inspectedActivity.event.metadata.retrieval_method === "semantic_hybrid"
+            ? "Meaning similarity + keywords (local models)"
+            : "Keywords only — semantic models are unavailable or disabled"}</p>
+        )}
+        {inspected === "question_cache" && inspectedActivity?.event.metadata?.candidates?.map((candidate) => (
+          <div key={candidate.question}>
+            <p>{candidate.question}</p>
+            <p>Semantic score {candidate.semantic_score.toFixed(3)} · Equivalence score {candidate.equivalence_score.toFixed(3)}</p>
+            <p>{candidate.accepted ? "Accepted for cache lookup. " : "Context only. "}{candidate.reason}</p>
+          </div>
+        ))}
         {modelCalls.map((call, index) => (
           <div className="model-call" key={call.id}>
             <p>Model call {index + 1}</p>

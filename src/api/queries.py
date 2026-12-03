@@ -59,7 +59,7 @@ def query_router(settings: Settings, state_path: Path) -> APIRouter:
         if body.session_id:
             link = (body.session_id, require_workspace(workspace_id), question)
         try:
-            create_tracking_run(state_path, run_id, conversation=link, user_name=(body.user_name or "").strip() or None)
+            create_tracking_run(state_path, run_id, conversation=link)
         except LookupError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         submissions.append(now)
