@@ -11,6 +11,7 @@ import unittest
 from unittest.mock import patch
 
 from src.agents.chat_context import utf8_size
+from src.auth.identity import SubjectGrant, VerifiedIdentity
 from src.config.settings import load_settings
 from src.observability.tracking import TrackingAgent, create_tracking_run, get_tracking_run
 from src.retrieval.semantic import get_semantic_retriever
@@ -18,14 +19,6 @@ from src.storage.conversations import create_session, initialize_conversations
 from src.workflows.memory_retrieval import retrieve_memory
 from src.workflows.query_pipeline import run_pipeline
 from tests.support import DatabaseTestCase, FakeGroq
-
-
-class SqlFixtureClient(FakeGroq):
-    """Seed a test cache from actual SQLite rows without a paid generation call."""
-
-    def answer_question(self, evidence: str, *, on_text=None) -> str:
-        self.answer_requests.append(evidence)
-        return ", ".join(str(row[0]) for row in json.loads(evidence)["rows"])
 
 
 @unittest.skipUnless(os.getenv("RUN_SEMANTIC_MODEL_TESTS") == "1", "Requires installed local models")
@@ -74,13 +67,15 @@ class RealSemanticMemoryTests(DatabaseTestCase):
 
     def test_semantic_cache_skips_both_groq_calls_across_sessions_and_promotes_alias(self) -> None:
         sql = "SELECT student_name FROM students WHERE enrollment_year = 2021"
-        provider = SqlFixtureClient([sql, sql, sql.replace("2021", "2022")])
+        provider = FakeGroq([sql, sql, sql.replace("2021", "2022")])
+        identity = VerifiedIdentity("admin-user", "admin-scope", SubjectGrant("data_admin", (), ()), ("user:admin",), 9999999999)
 
         def ask(question: str, run: str, workspace: str = "mine"):
-            chat = create_session(self.state_path, workspace)["session_id"]
-            create_tracking_run(self.state_path, run, conversation=(chat, workspace, question))
-            run_pipeline(self.settings, run, question, chat, workspace)
-            result = get_tracking_run(self.state_path, run)
+            scope = f"{identity.scope}:{workspace}"
+            chat = create_session(self.state_path, scope)["session_id"]
+            create_tracking_run(self.state_path, run, conversation=(chat, scope, question), owner_scope=identity.scope)
+            run_pipeline(self.settings, run, question, chat, workspace, identity=identity)
+            result = get_tracking_run(self.state_path, run, owner_scope=identity.scope)
             self.assertEqual(result["status"], "completed", result["error"])
             return result
 
@@ -89,7 +84,6 @@ class RealSemanticMemoryTests(DatabaseTestCase):
             paraphrase = ask("What are the names of students who joined in 2021?", "paraphrase")
             repeated = ask("What are the names of students who joined in 2021?", "repeated")
         self.assertEqual(provider.call_count, 1)
-        self.assertEqual(len(provider.answer_requests), 1)
         for result in [paraphrase, repeated]:
             self.assertEqual(result["results"], original["results"])
             self.assertTrue(any(event["metadata"].get("cache_hit") for event in result["events"]))

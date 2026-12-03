@@ -1,0 +1,47 @@
+{
+  "title": "College Text-to-SQL Local Observability",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "10s",
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "Workflow Runs (Total)",
+      "targets": [{ "expr": "sum(workflow_runs_total)" }]
+    },
+    {
+      "id": 2,
+      "type": "timeseries",
+      "title": "Run Latency p95 (s)",
+      "targets": [{ "expr": "histogram_quantile(0.95, sum(rate(query_run_duration_seconds_bucket[5m])) by (le))" }]
+    },
+    {
+      "id": 3,
+      "type": "timeseries",
+      "title": "LLM Tokens / s",
+      "targets": [{ "expr": "sum by (token_type) (rate(llm_tokens_total[5m]))" }]
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "Estimated LLM Cost (USD)",
+      "targets": [{ "expr": "sum(llm_cost_usd_total)" }]
+    },
+    {
+      "id": 5,
+      "type": "gauge",
+      "title": "Cache Hit Ratio",
+      "targets": [{ "expr": "sum(cache_requests_total{outcome=\"hit\"}) / clamp_min(sum(cache_requests_total), 1)" }]
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "Guardrail Violations & LLM Retries",
+      "targets": [
+        { "expr": "sum(rate(guardrail_violations_total[5m]))" },
+        { "expr": "sum(rate(llm_retries_total[5m]))" }
+      ]
+    }
+  ]
+}

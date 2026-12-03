@@ -222,7 +222,7 @@ export function WorkflowDiagram({ run, starting, cacheEnabled }: {
   const recentSeconds = inspectedActivity?.event.metadata?.recent_history_seconds;
   const retrievalSeconds = inspectedActivity?.event.metadata?.long_term_retrieval_seconds;
   const inspectedOperation = inspected === "generation" ? "generate_and_evaluate"
-    : inspected === "answer" ? "answer_question" : undefined;
+    : inspected === "answer" ? "select_answer_evidence" : undefined;
   const modelCalls = inspectedOperation ? run?.events.filter(
     (event) => event.stage === "usage" && event.metadata?.operation === inspectedOperation,
   ) ?? [] : [];

@@ -5,21 +5,23 @@ from __future__ import annotations
 import json
 import logging
 import math
+import random
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
-from typing import Any
+from typing import Any, Protocol
 
 from groq import APIConnectionError, APIError, APIStatusError, APITimeoutError, Groq
 from httpx import TransportError
 
 from ..observability.model_call import ModelCall
-from ..prompts import ANSWER_SYSTEM_PROMPT, SQL_SYSTEM_PROMPT
-from ..validation.prompt_safety import (
-    ANSWER_ERROR, QUESTION_ERROR, complete_answer_prefix, is_safe_answer, is_suspicious, scrub_prompt_data,
-)
+from ..prompts import ROUTER_SYSTEM_PROMPT, SQL_SYSTEM_PROMPT
+from ..validation.prompt_safety import QUESTION_ERROR, is_suspicious, scrub_prompt_data
+from .contracts import Route, RouteDependency
+from .execution_budget import check_budget, remaining_seconds
+from .grounding_contracts import EvidenceSelection
 
 
 logger = logging.getLogger(__name__)
@@ -37,9 +39,32 @@ QUERY_SCHEMA = {
     "additionalProperties": False,
 }
 
+ROUTING_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "route": {"type": "string", "enum": [route.value for route in Route]},
+        "confidence": {"type": "number"},
+        "sql_question": {"type": ["string", "null"]},
+        "rag_question": {"type": ["string", "null"]},
+        "dependency": {"anyOf": [
+            {"type": "string", "enum": [mode.value for mode in RouteDependency]}, {"type": "null"},
+        ]},
+        "clarification": {"type": ["string", "null"]},
+    },
+    "required": ["route", "confidence", "sql_question", "rag_question", "dependency", "clarification"],
+    "additionalProperties": False,
+}
 
 class GroqClientError(RuntimeError):
     pass
+
+
+class PermanentModelError(GroqClientError):
+    """Non-retryable application, authentication, billing, or content-policy error."""
+
+
+class PromptSecurityError(PermanentModelError):
+    """Input or schema failed security screening and must never be retried."""
 
 
 class RetryableGroqError(GroqClientError):
@@ -50,6 +75,18 @@ class RetryableGroqError(GroqClientError):
 
 def retry_delay_seconds(error: RetryableGroqError, attempt: int) -> float:
     return max(2 ** (attempt - 1), error.retry_after or 0)
+
+
+def retry_delay_with_jitter(
+    error: RetryableGroqError,
+    attempt: int,
+    *,
+    base: float = 1.0,
+    max_wait: float = MAX_RETRY_WAIT_SECONDS,
+) -> float:
+    exponential = min(max_wait, base * (2 ** max(0, attempt - 1)))
+    jittered = exponential * random.uniform(0.5, 1.0)
+    return max(jittered, min(max_wait, error.retry_after or 0.0))
 
 
 def _retry_after_seconds(error: APIStatusError) -> float | None:
@@ -78,6 +115,14 @@ class GeneratedQuery:
     sql: str
     relevant: bool
     reason: str
+
+
+class SqlGenerator(Protocol):
+    def generate_and_evaluate(
+        self, question: str, schema: str, previous_sql: str = "", validation_feedback: str = "",
+        conversation_history: str = "", memory_examples: str = "", question_cache_context: str = "",
+        document_context: str = "",
+    ) -> GeneratedQuery: ...
 
 
 class GroqClient:
@@ -110,14 +155,21 @@ class GroqClient:
 
     def _invoke(
         self, system_prompt: str, payload: dict[str, Any], *, operation: str, sql_output: bool = False,
-        on_text: Callable[[str], None] | None = None,
+        response_schema: tuple[str, dict[str, Any]] | None = None,
+        max_completion_tokens: int = 2048,
+        timeout_seconds: float | None = None,
     ) -> str:
+        check_budget()
         started = time.monotonic()
+        timeout = self.timeout_seconds if timeout_seconds is None else timeout_seconds
+        remaining = remaining_seconds()
+        if remaining is not None:
+            timeout = min(timeout, remaining)
         logger.info(
             "Sending request to Groq operation=%s model=%s timeout_seconds=%s",
             operation,
             self.model,
-            self.timeout_seconds,
+            timeout,
         )
         usage = None
         try:
@@ -125,12 +177,17 @@ class GroqClient:
             if self.model in GPT_OSS_MODELS:
                 options["reasoning_effort"] = "medium" if sql_output else "low"
             if sql_output:
+                response_schema = ("generated_sql_query", QUERY_SCHEMA)
+            if response_schema is not None:
+                name, schema = response_schema
                 options["response_format"] = (
                     {"type": "json_schema", "json_schema": {
-                        "name": "generated_sql_query", "strict": True, "schema": QUERY_SCHEMA,
+                        "name": name, "strict": True, "schema": schema,
                     }}
                     if self.model in GPT_OSS_MODELS else {"type": "json_object"}
                 )
+            if timeout_seconds is not None or remaining is not None:
+                options["timeout"] = timeout
             response = self.client.chat.completions.create(
                 model=self.model,
                 messages=[
@@ -141,32 +198,14 @@ class GroqClient:
                 ],
                 temperature=1 if sql_output else 0.2,
                 top_p=1,
-                max_completion_tokens=2048,
-                stream=on_text is not None,
+                max_completion_tokens=max_completion_tokens,
+                stream=False,
                 **options,
             )
-            if on_text is not None:
-                content = ""
-                finish_reason = None
-                with response as stream:
-                    for chunk in stream:
-                        usage = chunk.usage or getattr(chunk.x_groq, "usage", None) or usage
-                        if not chunk.choices:
-                            continue
-                        choice = chunk.choices[0]
-                        finish_reason = choice.finish_reason or finish_reason
-                        if getattr(choice.delta, "refusal", None) or finish_reason == "content_filter":
-                            raise GroqClientError("The model declined the request. Try asking a read-only database question.")
-                        if choice.delta.content:
-                            content += choice.delta.content
-                            on_text(content)
-                if finish_reason != "stop" or not content.strip():
-                    raise RetryableGroqError("The Groq answer stream ended before a complete answer arrived.")
-                return content.strip()
             usage = getattr(response, "usage", None)
         except APITimeoutError as exc:
             raise RetryableGroqError(
-                f"Groq {operation} exceeded its {self.timeout_seconds:g}-second limit."
+                f"Groq {operation} exceeded its {timeout:g}-second limit."
             ) from exc
         except APIConnectionError as exc:
             raise RetryableGroqError(
@@ -195,7 +234,7 @@ class GroqClient:
             elif code == "context_length_exceeded":
                 message = "The model's context limit was exceeded. Start a new chat or reduce the chat context limit."
             elif code == "json_validate_failed":
-                raise RetryableGroqError("Groq could not generate the required query JSON.") from exc
+                raise RetryableGroqError("Groq could not generate the required structured JSON.") from exc
             elif exc.status_code == 404:
                 message = (
                     f"Groq could not find model '{self.model}' or this project cannot access it. "
@@ -203,24 +242,28 @@ class GroqClient:
                 )
             else:
                 message = f"Groq rejected the request (HTTP {exc.status_code})."
-            raise GroqClientError(message + request_suffix) from exc
+            raise PermanentModelError(message + request_suffix) from exc
         except (APIError, TransportError) as exc:
             raise RetryableGroqError("The Groq response was interrupted. Please try again.") from exc
         finally:
             if self.on_usage:
+                details = getattr(usage, "prompt_tokens_details", None) if usage is not None else None
+                cached_tokens = getattr(details, "cached_tokens", None) if details is not None else None
                 self.on_usage(ModelCall(
                     operation=operation,
                     elapsed_seconds=time.monotonic() - started,
                     prompt_tokens=usage.prompt_tokens if usage is not None else None,
                     completion_tokens=usage.completion_tokens if usage is not None else None,
                     total_tokens=usage.total_tokens if usage is not None else None,
+                    cached_tokens=cached_tokens,
+                    model=self.model,
                 ))
 
         if not response.choices:
             raise RetryableGroqError("Groq returned no completion choices.")
         choice = response.choices[0]
         if getattr(choice.message, "refusal", None) or choice.finish_reason == "content_filter":
-            raise GroqClientError("The model declined the request. Try asking a read-only database question.")
+            raise PermanentModelError("The model declined the request. Try asking a read-only database question.")
         if choice.finish_reason == "length":
             raise RetryableGroqError("The Groq completion ended before the response was complete.")
         content = (choice.message.content or "").strip()
@@ -237,6 +280,16 @@ class GroqClient:
         )
         return content
 
+    def classify_intent(
+        self, question: str, recent_questions: tuple[str, ...], database_tables: tuple[str, ...],
+    ) -> str:
+        return self._invoke(
+            ROUTER_SYSTEM_PROMPT,
+            {"question": question, "recent_questions": list(recent_questions), "approved_database_tables": list(database_tables)},
+            operation="classify_intent", response_schema=("intent_route", ROUTING_SCHEMA),
+            max_completion_tokens=640, timeout_seconds=min(self.timeout_seconds, 8),
+        )
+
     def generate_and_evaluate(
         self,
         question: str,
@@ -246,11 +299,12 @@ class GroqClient:
         conversation_history: str = "",
         memory_examples: str = "",
         question_cache_context: str = "",
+        document_context: str = "",
     ) -> GeneratedQuery:
         if is_suspicious(question):
-            raise GroqClientError(QUESTION_ERROR)
+            raise PromptSecurityError(QUESTION_ERROR)
         if is_suspicious(schema):
-            raise GroqClientError("The database schema contains instruction-like content and cannot be sent to Groq.")
+            raise PromptSecurityError("The database schema contains instruction-like content and cannot be sent to Groq.")
         content = self._invoke(
             SQL_SYSTEM_PROMPT,
             {
@@ -261,6 +315,7 @@ class GroqClient:
                 "examples": json.loads(memory_examples or "[]"),
                 "previous_sql": previous_sql,
                 "validation_error": validation_feedback,
+                **({"document_evidence": json.loads(document_context)} if document_context else {}),
             },
             operation="generate_and_evaluate",
             sql_output=True,
@@ -283,24 +338,9 @@ class GroqClient:
             raise RetryableGroqError("Groq's SQL response failed the output safety check.")
         return GeneratedQuery(sql=sql, relevant=result["relevant"], reason=reason)
 
-    def answer_question(self, evidence: str, *, on_text: Callable[[str], None] | None = None) -> str:
-        published = ""
-
-        def publish_checked(draft: str) -> None:
-            nonlocal published
-            if draft.strip() and not is_safe_answer(draft):
-                raise RetryableGroqError(ANSWER_ERROR)
-            prefix = complete_answer_prefix(draft)
-            if on_text is not None and prefix.strip() and prefix != published:
-                on_text(prefix)
-                published = prefix
-
-        answer = self._invoke(
-            ANSWER_SYSTEM_PROMPT,
-            json.loads(evidence),
-            operation="answer_question",
-            on_text=publish_checked if on_text is not None else None,
+    def select_answer_evidence(self, system_prompt: str, evidence: dict[str, Any]) -> str:
+        return self._invoke(
+            system_prompt, evidence, operation="select_answer_evidence",
+            response_schema=("answer_evidence_selection", EvidenceSelection.model_json_schema()),
+            max_completion_tokens=800,
         )
-        if not is_safe_answer(answer):
-            raise RetryableGroqError(ANSWER_ERROR)
-        return answer

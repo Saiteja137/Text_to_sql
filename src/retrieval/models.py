@@ -11,6 +11,14 @@ EQUIVALENCE_MODEL = "cross-encoder/quora-distilroberta-base"
 logger = logging.getLogger(__name__)
 
 
+def load_embedding_model(directory: str):
+    import torch
+    from sentence_transformers import SentenceTransformer
+
+    torch.set_num_threads(2)
+    return SentenceTransformer(directory, device="cpu", local_files_only=True)
+
+
 @lru_cache(maxsize=2)
 def load_models(directory: str):
     root = Path(directory)
@@ -19,10 +27,9 @@ def load_models(directory: str):
         return None
     try:
         import torch
-        from sentence_transformers import CrossEncoder, SentenceTransformer
+        from sentence_transformers import CrossEncoder
 
-        torch.set_num_threads(2)
-        embedding = SentenceTransformer(str(root / "embedding"), device="cpu", local_files_only=True)
+        embedding = load_embedding_model(str(root / "embedding"))
         equivalence = CrossEncoder(
             str(root / "question_equivalence"), device="cpu", local_files_only=True,
             activation_fn=torch.nn.Sigmoid(), max_length=512,

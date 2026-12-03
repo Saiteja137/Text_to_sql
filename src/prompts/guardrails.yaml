@@ -1,0 +1,8 @@
+question_error: "Rephrase this as a college database question and remove prompt-control instructions or credentials."
+omitted_text: "[value omitted by context policy]"
+refusal_messages:
+  unauthorized: "You are not authorized to access this resource."
+  unauthorized_sql: "You are not authorized to access database results."
+  unauthorized_document: "You are not authorized to access these documents."
+  sensitive_exposure: "The response was withheld because it contained sensitive information."
+  abusive_content: "I cannot process abusive or threatening requests."

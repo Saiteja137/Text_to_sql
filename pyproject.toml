@@ -13,7 +13,7 @@ where = ["."]
 include = ["src", "src.*"]
 
 [tool.setuptools.package-data]
-"src.prompts" = ["system.yaml"]
+"src.prompts" = ["*.yaml"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

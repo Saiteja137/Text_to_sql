@@ -9,11 +9,13 @@ from typing import TypedDict
 from langgraph.graph import END, StateGraph
 
 from ..agents.groq_client import (
-    MAX_RETRY_WAIT_SECONDS, GroqClient, GroqClientError, RetryableGroqError, retry_delay_seconds,
+    MAX_RETRY_WAIT_SECONDS, GroqClientError, RetryableGroqError, SqlGenerator, retry_delay_seconds,
 )
+from ..agents.execution_budget import check_budget, retry_fits
+from ..config.sql_policy import COLLEGE_SQL_POLICY, SqlAccessPolicy
 from ..storage.database import read_schema, schema_cache_identity
-from ..observability.tracking import TrackingAgent
-from ..storage.query_cache import cache_sql, get_cached_sql
+from ..observability.tracking import TrackingAgent, discard_progress
+from ..storage.query_cache import DEFAULT_CACHE_VERSION, cache_sql, get_cached_sql
 from ..validation.prompt_safety import is_suspicious
 from ..validation.sql_safety import SqlValidationError, ValidationStage, validate_read_only_sql
 
@@ -22,6 +24,7 @@ class WorkflowState(TypedDict):
     question: str
     schema_identity: str
     prompt_schema: str
+    full_prompt_schema: str
     attempts: int
     sql: str
     feedback: str
@@ -36,7 +39,10 @@ class WorkflowState(TypedDict):
 
 
 class GenerationError(RuntimeError):
-    pass
+    def __init__(self, message: str, *, attempts: int | None = None, stage: str = "generation") -> None:
+        super().__init__(message)
+        self.attempts = attempts
+        self.stage = stage
 
 
 class UnsupportedQuestion(GenerationError):
@@ -52,31 +58,39 @@ def run_sql_workflow(
     database_path: str,
     max_attempts: int,
     query_timeout_seconds: float,
-    client: GroqClient,
-    tracker: TrackingAgent,
+    client: SqlGenerator,
+    tracker: TrackingAgent | None = None,
+    policy: SqlAccessPolicy = COLLEGE_SQL_POLICY,
     cache_store_path: Path | None = None,
     cache_model: str = "",
     cache_ttl_seconds: int = 0,
+    cache_version: str = DEFAULT_CACHE_VERSION,
+    schema_cache_ttl_seconds: float = 300.0,
     cache_question: str | None = None,
     equivalent_questions: tuple[str, ...] = (),
     conversation_history: str = "",
     memory_examples: str = "",
     question_cache_context: str = "",
+    document_context: str = "",
 ) -> tuple[str, int, str]:
     if not 1 <= max_attempts <= 3:
         raise ValueError("The SQL workflow supports 1 to 3 attempts.")
     path = Path(database_path)
     cache_question = cache_question or question
+    record = tracker.record if tracker is not None else discard_progress
 
-    def load_schema(_: WorkflowState) -> dict[str, str]:
+    def load_schema(state: WorkflowState) -> dict[str, str]:
         started = time.monotonic()
-        tracker.record("schema", "running", "Reading tables, columns, and relationships.")
+        record("schema", "running", "Reading approved tables, columns, and relationships.")
         try:
-            schema = read_schema(path)
+            schema = read_schema(
+                path, policy=policy, question=state["question"], timeout_seconds=query_timeout_seconds,
+                cache_ttl_seconds=schema_cache_ttl_seconds,
+            )
         except (OSError, RuntimeError, sqlite3.Error) as exc:
             elapsed = time.monotonic() - started
             logger.error("Database schema retrieval failed elapsed_seconds=%.1f error=%s", elapsed, exc)
-            tracker.record("schema", "failed", f"Could not retrieve database schema: {exc}")
+            record("schema", "failed", f"Could not retrieve database schema: {exc}")
             raise
         elapsed = time.monotonic() - started
         logger.info(
@@ -84,42 +98,45 @@ def run_sql_workflow(
             elapsed,
             len(schema.prompt),
         )
-        tracker.record(
+        record(
             "schema",
             "completed",
             f"Prepared the SQLite schema snapshot ({len(schema.prompt)} characters).",
             metadata={"schema": schema.prompt},
         )
-        return {"prompt_schema": schema.prompt}
+        return {"prompt_schema": schema.prompt, "full_prompt_schema": schema.full_prompt}
 
     def lookup_cache(_: WorkflowState) -> dict[str, object]:
         if cache_store_path is None or cache_ttl_seconds <= 0:
             return {}
-        tracker.record("cache", "running", "Checking exact and verified equivalent questions against the current database catalog.")
-        identity = schema_cache_identity(path, query_timeout_seconds)
+        record("cache", "running", "Checking exact and verified equivalent questions against the approved database catalog.")
+        identity = schema_cache_identity(path, query_timeout_seconds, policy)
         cached_sql = None
         for candidate in dict.fromkeys((cache_question, *equivalent_questions)):
-            cached_sql = get_cached_sql(cache_store_path, candidate, identity, cache_model)
+            cached_sql = get_cached_sql(
+                cache_store_path, candidate, identity, cache_model, cache_version=cache_version,
+            )
             if cached_sql is not None:
                 break
         if cached_sql is None:
-            tracker.record("cache", "completed", "No live SQL cache entry matched this question, conversation scope, and database catalog.")
+            record("cache", "completed", "No live SQL cache entry matched this question, conversation scope, and database catalog.")
             return {"schema_identity": identity}
         if is_suspicious(cached_sql):
-            tracker.record("cache", "completed", "Cached SQL failed the output safety check. Generating fresh SQL.")
+            record("cache", "completed", "Cached SQL failed the output safety check. Generating fresh SQL.")
             return {"schema_identity": identity}
-        tracker.record(
+        record(
             "cache", "completed", "Found validated SQL for the question. Checking it against the live database.",
             metadata={"sql": cached_sql, "cache_hit": True},
         )
         return {"schema_identity": identity, "sql": cached_sql, "relevant": True, "cache_hit": True, "matched_cache_question": candidate}
 
     def generate(state: WorkflowState) -> dict[str, object]:
+        check_budget()
         attempt = state["attempts"] + 1
         logger.info(
             "Starting combined SQL generation and relevance check attempt=%s", attempt
         )
-        tracker.record(
+        record(
             "generation",
             "running",
             "Sending one Groq request to generate and self-check SQL.",
@@ -130,18 +147,19 @@ def run_sql_workflow(
             generated = client.generate_and_evaluate(
                 state["question"], state["prompt_schema"], state["sql"], state["feedback"],
                 conversation_history, memory_examples, question_cache_context,
+                *((document_context,) if document_context else ()),
             )
         except RetryableGroqError as exc:
             delay = retry_delay_seconds(exc, attempt)
-            if attempt < max_attempts and delay <= MAX_RETRY_WAIT_SECONDS:
-                tracker.record("generation", "retrying", str(exc), attempt=attempt)
+            if attempt < max_attempts and delay <= MAX_RETRY_WAIT_SECONDS and retry_fits(delay):
+                record("generation", "retrying", str(exc), attempt=attempt)
                 return {"attempts": attempt, "model_error": str(exc), "retry_delay": delay}
             attempt_label = "attempt" if attempt == 1 else "attempts"
             message = f"SQL generation stopped after {attempt} {attempt_label}. {exc} Try again later."
             if attempt < max_attempts:
                 message = f"{exc} Try again in at least {delay:g} seconds."
-            tracker.record("generation", "failed", message, attempt=attempt)
-            raise GenerationError(message) from exc
+            record("generation", "failed", message, attempt=attempt)
+            raise GenerationError(message, attempts=attempt) from exc
         except GroqClientError as exc:
             logger.error(
                 "SQL generation and relevance check failed attempt=%s "
@@ -150,7 +168,7 @@ def run_sql_workflow(
                 time.monotonic() - started,
                 exc,
             )
-            tracker.record("generation", "failed", str(exc), attempt=attempt)
+            record("generation", "failed", str(exc), attempt=attempt)
             raise
         elapsed = time.monotonic() - started
         logger.info(
@@ -161,7 +179,7 @@ def run_sql_workflow(
             elapsed,
             len(generated.sql),
         )
-        tracker.record(
+        record(
             "generation",
             "completed",
             f"Combined generation and relevance check completed ({elapsed:.1f}s).",
@@ -174,7 +192,7 @@ def run_sql_workflow(
             else "The request is not answerable from this schema."
         )
         unsupported = not generated.relevant and not generated.sql.strip()
-        tracker.record(
+        record(
             "evaluation",
             "completed" if generated.relevant or unsupported else "retrying",
             evaluation_reason,
@@ -193,10 +211,11 @@ def run_sql_workflow(
         }
 
     def validate(state: WorkflowState) -> dict[str, str | bool]:
+        check_budget()
         attempt = state["attempts"]
 
         def record_start(stage: ValidationStage) -> None:
-            tracker.record(
+            record(
                 "validation",
                 "running",
                 f"Checking SQL {stage}.",
@@ -205,7 +224,7 @@ def run_sql_workflow(
             )
 
         def record_pass(stage: ValidationStage) -> None:
-            tracker.record(
+            record(
                 "validation",
                 "completed",
                 f"{stage.capitalize()} validation passed.",
@@ -215,12 +234,12 @@ def run_sql_workflow(
 
         try:
             validate_read_only_sql(
-                state["sql"], path, query_timeout_seconds,
+                state["sql"], path, query_timeout_seconds, policy=policy,
                 on_start=record_start, on_pass=record_pass,
             )
         except SqlValidationError as exc:
             message = str(exc)
-            tracker.record(
+            record(
                 "validation",
                 "retrying",
                 message,
@@ -234,15 +253,22 @@ def run_sql_workflow(
             }
         return {"validation_error": ""}
 
-    def retry_or_finish(state: WorkflowState) -> dict[str, bool]:
+    def retry_or_finish(state: WorkflowState) -> dict[str, bool | str]:
         exhausted = state["attempts"] >= max_attempts
+        prompt_schema = state["prompt_schema"]
         if not exhausted:
             model_error = state["model_error"]
             delay = state["retry_delay"] if model_error else 0
             detail = "Sending the original question, system instructions, schema, previous SQL, and error feedback to the model."
             if model_error:
                 detail = f"Retrying the model in {delay:g} seconds. {model_error}"
-            tracker.record(
+            can_widen = prompt_schema != state["full_prompt_schema"]
+            if can_widen and (state["unsupported"] or state["validation_error"].startswith("Schema validation failed:")):
+                prompt_schema = state["full_prompt_schema"]
+                record("schema", "completed", "Expanded to the full approved schema for the next attempt.", metadata={
+                    "schema": prompt_schema,
+                })
+            record(
                 "retry",
                 "running",
                 detail,
@@ -250,10 +276,10 @@ def run_sql_workflow(
             )
             if delay:
                 time.sleep(delay)
-        return {"exhausted": exhausted}
+        return {"exhausted": exhausted, "prompt_schema": prompt_schema}
 
     def finish(state: WorkflowState) -> dict[str, bool]:
-        tracker.record(
+        record(
             "workflow", "running", "Preparing validated SQL for read-only execution.",
             attempt=state["attempts"],
         )
@@ -269,8 +295,9 @@ def run_sql_workflow(
                 cache_model,
                 state["sql"],
                 cache_ttl_seconds,
+                cache_version=cache_version,
             )
-        tracker.record(
+        record(
             "workflow",
             "completed",
             "SQL passed validation and relevance evaluation.",
@@ -281,6 +308,8 @@ def run_sql_workflow(
 
     def after_generation(state: WorkflowState) -> str:
         if state["unsupported"]:
+            if state["attempts"] < max_attempts and state["prompt_schema"] != state["full_prompt_schema"]:
+                return "retry"
             return "unsupported"
         if state["model_error"]:
             return "retry"
@@ -315,6 +344,7 @@ def run_sql_workflow(
         "question": question,
         "schema_identity": "",
         "prompt_schema": "",
+        "full_prompt_schema": "",
         "attempts": 0,
         "sql": "",
         "feedback": "",
@@ -333,7 +363,7 @@ def run_sql_workflow(
         logger.error("LangGraph workflow could not complete its Groq request: %s", exc)
         raise
     if state["unsupported"]:
-        raise UnsupportedQuestion("The request cannot be answered using the college database.")
+        raise UnsupportedQuestion("The request cannot be answered using the college database.", attempts=state["attempts"])
     if not state["relevant"] or state["exhausted"]:
         attempts = state["attempts"]
         attempt_label = "attempt" if attempts == 1 else "attempts"
@@ -342,6 +372,7 @@ def run_sql_workflow(
             "No query was executed. Try rephrasing the question with the data and filters you need. "
             f"Last issue: {state['feedback']}"
         )
-        tracker.record("workflow", "failed", message, attempt=attempts)
-        raise GenerationError(message)
+        record("workflow", "failed", message, attempt=attempts)
+        stage = "validation" if state["validation_error"] else "generation"
+        raise GenerationError(message, attempts=attempts, stage=stage)
     return state["sql"], state["attempts"], state["schema_identity"]

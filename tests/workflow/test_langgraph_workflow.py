@@ -48,7 +48,7 @@ class LangGraphWorkflowTests(DatabaseTestCase):
             request.side_effect = [
                 completion("SELECT * FROM missing"),
                 rate_limited,
-                completion("SELECT * FROM employees"),
+                completion("SELECT employee_name FROM employees"),
             ]
             sql, attempts, _ = run_sql_workflow(
                 question="Show employees",
@@ -58,7 +58,7 @@ class LangGraphWorkflowTests(DatabaseTestCase):
                 client=GroqClient("test-key", "test-model"),
                 tracker=TrackingAgent(self.state_path, run_id),
             )
-            self.assertEqual((sql, attempts), ("SELECT * FROM employees", 3))
+            self.assertEqual((sql, attempts), ("SELECT employee_name FROM employees", 3))
             self.assertEqual(request.call_count, 3)
             self.assertEqual(request.call_args_list[1].kwargs, request.call_args_list[2].kwargs)
             self.assertIn("no such table: missing", request.call_args.kwargs["messages"][1]["content"])
@@ -92,14 +92,16 @@ class LangGraphWorkflowTests(DatabaseTestCase):
         payload = json.loads(user["content"])
         self.assertEqual(payload["question"], question)
         schema = read_schema(self.database_path)
-        self.assertEqual(payload["schema"], schema.prompt)
+        self.assertEqual(payload["schema"], schema.full_prompt)
         self.assertLess(len(schema.prompt), len(schema.full))
         run = get_tracking_run(self.state_path, run_id)
         assert run is not None
         schema_event = next(
             event for event in run["events"] if event["stage"] == "schema" and event["status"] == "completed"
         )
-        self.assertEqual(schema_event["metadata"]["schema"], schema.prompt)
+        narrowed = read_schema(self.database_path, question=question)
+        self.assertEqual(schema_event["metadata"]["schema"], narrowed.prompt)
+        self.assertNotEqual(narrowed.prompt, payload["schema"])
         self.assertEqual(payload["previous_sql"], rejected_sql)
         self.assertIn("Schema validation failed: no such table: missing_table", payload["validation_error"])
         self.assertEqual(retry["model"], "openai/gpt-oss-120b")

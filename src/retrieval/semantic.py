@@ -39,11 +39,16 @@ def _protected_values(text: str) -> tuple[list[str], list[tuple[str, str]]]:
 
 
 class SemanticRetriever:
-    def __init__(self, path: Path, workspace_id: str, models, *, model_version: str):
+    def __init__(
+        self, path: Path, workspace_id: str, models, *, model_version: str,
+        min_semantic_score: float = MIN_SEMANTIC_SCORE, min_equivalence_score: float = MIN_EQUIVALENCE_SCORE,
+    ):
         self.path = path
         self.workspace_id = workspace_id
         self.embedding, self.equivalence = models
         self.model_version = model_version
+        self.min_semantic_score = min_semantic_score
+        self.min_equivalence_score = min_equivalence_score
 
     def _vectors(self, questions: list[str]):
         import numpy as np
@@ -96,7 +101,7 @@ class SemanticRetriever:
             for text, similarity, lexical in zip(candidates, dense, keyword_scores)
         ]
         # A keyword match alone can still be handled by the lexical fallback.
-        return sorted((match for match in matches if match.semantic_score >= MIN_SEMANTIC_SCORE), key=lambda match: -match.score)
+        return sorted((match for match in matches if match.semantic_score >= self.min_semantic_score), key=lambda match: -match.score)
 
     def equivalent(self, question: str, candidate: str) -> tuple[bool, float, str]:
         if _protected_values(question) != _protected_values(candidate):
@@ -107,7 +112,7 @@ class SemanticRetriever:
             return False, 0.0, "Question pair exceeds the local verifier's context."
         scores = self.equivalence.predict(pairs, show_progress_bar=False)
         confidence = min(float(scores[0]), float(scores[1]))
-        accepted = confidence >= MIN_EQUIVALENCE_SCORE
+        accepted = confidence >= self.min_equivalence_score
         return accepted, confidence, "Equivalent meaning." if accepted else "Meaning is related or uncertain; generate fresh SQL."
 
 
@@ -121,4 +126,12 @@ def get_semantic_retriever(settings, workspace_id: str) -> SemanticRetriever | N
     # Updating local embedding weights invalidates stored vectors automatically.
     model_file = Path(directory) / "embedding" / "model.safetensors"
     version = f"minilm-v1:{model_file.stat().st_mtime_ns}:{model_file.stat().st_size}"
-    return SemanticRetriever(Path(settings["STATE_DB_PATH"]), workspace_id, models, model_version=version)
+    policy = settings.get("CACHE_POLICY")
+    return SemanticRetriever(
+        Path(settings["STATE_DB_PATH"]),
+        workspace_id,
+        models,
+        model_version=version,
+        min_semantic_score=policy.min_semantic_score if policy else MIN_SEMANTIC_SCORE,
+        min_equivalence_score=policy.min_equivalence_score if policy else MIN_EQUIVALENCE_SCORE,
+    )

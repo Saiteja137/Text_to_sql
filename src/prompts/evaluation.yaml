@@ -1,0 +1,7 @@
+judge_prompt: |-
+  Evaluate the assistant's answer against the user question and expected ground truth.
+  Score from 0.0 (incorrect, ungrounded, or off-topic) to 1.0 (accurate, relevant, and grounded).
+  Question: {question}
+  Expected: {expected}
+  Answer: {answer}
+  Return JSON with numeric "score" (0.0-1.0) and brief "reason".

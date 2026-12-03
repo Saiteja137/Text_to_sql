@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import json
 import sqlite3
-import time
 from contextlib import closing
 from unittest.mock import patch
 
@@ -10,20 +9,19 @@ from fastapi.testclient import TestClient
 
 from src.app import create_app
 from src.observability.model_call import ModelCall
-from src.agents.groq_client import GeneratedQuery, GroqClientError
 
-from tests.support import DatabaseTestCase, FakeGroq
+from tests.support import DatabaseTestCase, FakeGroq, auth_headers, auth_settings
 
 
 class ConversationTests(DatabaseTestCase):
     def test_list_paraphrase_reuses_sql_and_answer_but_year_change_generates_sql(self) -> None:
-        app = create_app({"DATABASE_PATH": self.database_path, "STATE_DB_PATH": self.state_path})
+        app = create_app({"DATABASE_PATH": self.database_path, "STATE_DB_PATH": self.state_path, **auth_settings()})
         client = FakeGroq([
             "SELECT student_name FROM students WHERE enrollment_year = 2021",
             "SELECT student_name FROM students WHERE enrollment_year = 2022",
         ])
         with patch("src.workflows.query_pipeline.GroqClient", return_value=client), TestClient(
-            app, headers={"X-Workspace-Id": "b" * 32},
+            app, headers={"X-Workspace-Id": "b" * 32, **auth_headers()},
         ) as web:
             def ask(question: str) -> dict:
                 chat = web.post("/api/sessions").json()["session_id"]
@@ -36,7 +34,7 @@ class ConversationTests(DatabaseTestCase):
             self.assertEqual(first["results"], equivalent["results"])
             self.assertTrue(any(event["metadata"].get("cache_hit") for event in equivalent["events"]))
             self.assertTrue(any(event["metadata"].get("answer_cache_hit") for event in equivalent["events"]))
-            self.assertEqual((client.call_count, len(client.answer_requests)), (1, 1))
+            self.assertEqual(client.call_count, 1)
 
             changed = ask("Could you show me the student names for enrollment year 2022?")
             self.assertNotEqual(changed["results"]["rows"], first["results"]["rows"])
@@ -45,11 +43,11 @@ class ConversationTests(DatabaseTestCase):
             self.assertEqual(client.call_count, 2)
 
     def test_greeting_and_out_of_scope_chat_skip_sql_retries(self) -> None:
-        app = create_app({"DATABASE_PATH": self.database_path, "STATE_DB_PATH": self.state_path})
+        app = create_app({"DATABASE_PATH": self.database_path, "STATE_DB_PATH": self.state_path, **auth_settings()})
         client = FakeGroq(["SELECT COUNT(*) FROM employees", "SELECT COUNT(*) FROM employees"])
         with (
             patch("src.workflows.query_pipeline.GroqClient", return_value=client) as provider,
-            TestClient(app, headers={"X-Workspace-Id": "c" * 32}) as web,
+            TestClient(app, headers={"X-Workspace-Id": "c" * 32, **auth_headers()}) as web,
         ):
             session = web.post("/api/sessions").json()["session_id"]
 
@@ -72,9 +70,9 @@ class ConversationTests(DatabaseTestCase):
             self.assertEqual(data["results"]["rows"], [[10]])
             self.assertEqual(client.call_count, 1)
 
-            with patch.object(client, "generate_and_evaluate", return_value=GeneratedQuery("", False, "Outside college data.")) as generate:
+            with patch.object(client, "generate_and_evaluate") as generate:
                 unsupported = ask("What is the weather?")
-                generate.assert_called_once()
+                generate.assert_not_called()
             self.assertEqual(unsupported["status"], "completed")
             self.assertIn("college database", unsupported["answer"])
             self.assertIsNone(unsupported["results"])
@@ -92,6 +90,7 @@ class ConversationTests(DatabaseTestCase):
             "DATABASE_PATH": self.database_path,
             "STATE_DB_PATH": self.state_path,
             "QUERY_CACHE_TTL_SECONDS": 3600,
+            **auth_settings(),
         })
         question = "how many employtees are in each department?"
         sql = """
@@ -104,7 +103,7 @@ class ConversationTests(DatabaseTestCase):
             "SELECT COUNT(*) FROM employees WHERE department_id = 1",
         ])
         with patch("src.workflows.query_pipeline.GroqClient", return_value=client), TestClient(
-            app, headers={"X-Workspace-Id": "e" * 32},
+            app, headers={"X-Workspace-Id": "e" * 32, **auth_headers()},
         ) as web:
             session = web.post("/api/sessions").json()["session_id"]
 
@@ -124,7 +123,6 @@ class ConversationTests(DatabaseTestCase):
             paraphrase = ask("count of employess from departrments]", other_chat)
             corrected = ask("how many employees in eacj department", other_chat)
             self.assertEqual(client.call_count, 2)
-            self.assertEqual(len(client.answer_requests), 1)
             self.assertEqual(repeated["answer"], original["answer"])
             self.assertEqual(paraphrase["answer"], original["answer"])
             self.assertEqual(corrected["answer"], original["answer"])
@@ -141,7 +139,6 @@ class ConversationTests(DatabaseTestCase):
                 db.execute("UPDATE employees SET department_id = 2 WHERE employee_id = 1")
             refreshed = ask("Staff count per department", other_chat)
             self.assertEqual(client.call_count, 2)
-            self.assertEqual(len(client.answer_requests), 1)
             self.assertIn("Artificial Intelligence: 2 employees", refreshed["answer"])
             self.assertIn("Computer Science: 4 employees", refreshed["answer"])
             self.assertNotEqual(refreshed["results"]["rows"], original["results"]["rows"])
@@ -150,7 +147,6 @@ class ConversationTests(DatabaseTestCase):
             ask("List courses")
             later = ask(question)
             self.assertEqual(client.call_count, 3)
-            self.assertEqual(len(client.answer_requests), 2)
             self.assertEqual(later["answer"], refreshed["answer"])
             self.assertTrue(any(event["metadata"].get("answer_cache_hit") for event in later["events"]))
             filtered = ask("How many employees are in the Artificial Intelligence department?", other_chat)
@@ -159,29 +155,21 @@ class ConversationTests(DatabaseTestCase):
             self.assertFalse(any(event["metadata"].get("cache_hit") for event in filtered["events"]))
 
     def test_token_usage_is_saved_per_model_call_and_conversation_turn(self) -> None:
-        app = create_app({"DATABASE_PATH": self.database_path, "STATE_DB_PATH": self.state_path})
+        app = create_app({"DATABASE_PATH": self.database_path, "STATE_DB_PATH": self.state_path, **auth_settings()})
         client = FakeGroq(["SELECT COUNT(*) FROM employees"])
         generate = client.generate_and_evaluate
-        answer = client.answer_question
 
         def create_client(*args, on_usage):
             def generate_with_usage(*prompt):
                 on_usage(ModelCall("generate_and_evaluate", 0.25, 40, 10, 50))
                 return generate(*prompt)
 
-            def answer_with_usage(evidence, *, on_text):
-                on_text("There are")
-                time.sleep(0.5)
-                on_usage(ModelCall("answer_question", 0.5, 35, 5, 40))
-                return answer(evidence, on_text=on_text)
-
             client.generate_and_evaluate = generate_with_usage
-            client.answer_question = answer_with_usage
             return client
 
         with (
             patch("src.workflows.query_pipeline.GroqClient", side_effect=create_client),
-            TestClient(app, headers={"X-Workspace-Id": "d" * 32}) as web,
+            TestClient(app, headers={"X-Workspace-Id": "d" * 32, **auth_headers()}) as web,
         ):
             session_id = web.post("/api/sessions").json()["session_id"]
             run_id = web.post("/api/query", json={
@@ -189,33 +177,33 @@ class ConversationTests(DatabaseTestCase):
             }).json()["run_id"]
             events = web.get(f"/api/runs/{run_id}/events").text
             snapshots = [json.loads(line[6:]) for line in events.splitlines() if line.startswith("data: ")]
-            self.assertTrue(any(item["answer_draft"] == "There are" and item["answer"] is None for item in snapshots))
+            self.assertIn("Count: 10", snapshots[-1]["answer"])
             self.assertIsNone(snapshots[-1]["answer_draft"])
             run = web.get(f"/api/runs/{run_id}").json()
             turn = web.get(f"/api/sessions/{session_id}").json()["turns"][0]
             for result in (run, turn):
-                self.assertEqual((result["prompt_tokens"], result["completion_tokens"], result["total_tokens"]), (75, 15, 90))
+                self.assertEqual((result["prompt_tokens"], result["completion_tokens"], result["total_tokens"]), (40, 10, 50))
                 self.assertGreaterEqual(result["updated_at"], result["created_at"])
             calls = [event["metadata"] for event in run["events"] if event["stage"] == "usage"]
-            self.assertEqual([call["total_tokens"] for call in calls], [50, 40])
-            self.assertEqual([call["elapsed_seconds"] for call in calls], [0.25, 0.5])
+            self.assertEqual([call["total_tokens"] for call in calls], [50])
+            self.assertEqual([call["elapsed_seconds"] for call in calls], [0.25])
 
-    def test_answer_failure_keeps_query_results_for_graph_view(self) -> None:
-        app = create_app({"DATABASE_PATH": self.database_path, "STATE_DB_PATH": self.state_path})
-        client = FakeGroq(["SELECT COUNT(*) FROM employees"])
+    def test_empty_query_keeps_original_result_and_citation(self) -> None:
+        app = create_app({"DATABASE_PATH": self.database_path, "STATE_DB_PATH": self.state_path, **auth_settings()})
+        client = FakeGroq(["SELECT employee_name FROM employees WHERE employee_id = -1"])
         with (
             patch("src.workflows.query_pipeline.GroqClient", return_value=client),
-            patch.object(client, "answer_question", side_effect=GroqClientError("Answer provider refused the request.")),
-            TestClient(app, headers={"X-Workspace-Id": "c" * 32}) as web,
+            TestClient(app, headers={"X-Workspace-Id": "c" * 32, **auth_headers()}) as web,
         ):
             session_id = web.post("/api/sessions").json()["session_id"]
             run_id = web.post("/api/query", json={"session_id": session_id, "question": "Count employees"}).json()["run_id"]
             web.get(f"/api/runs/{run_id}/events")
             run = web.get(f"/api/runs/{run_id}").json()
-            self.assertEqual((run["status"], run["current_stage"]), ("failed", "answer"))
-            self.assertIsNone(run["answer"])
-            self.assertEqual(run["results"]["rows"], [[10]])
-            self.assertIn("available in Graph View", run["error"])
+            self.assertEqual((run["status"], run["current_stage"]), ("completed", "response"))
+            self.assertIn("no matching records", run["answer"])
+            self.assertEqual(run["results"]["rows"], [])
+            self.assertEqual(run["events"][-1]["metadata"]["coverage"], "empty")
+            self.assertEqual(run["events"][-1]["metadata"]["citations"][0]["evidence_id"], run_id)
 
     def test_chat_history_memory_cache_and_workspace_scope(self) -> None:
         settings = {
@@ -223,9 +211,11 @@ class ConversationTests(DatabaseTestCase):
             "STATE_DB_PATH": self.state_path,
             "QUERY_CACHE_TTL_SECONDS": 3600,
             "CHAT_CONTEXT_MAX_TOKENS": 512,
+            **auth_settings(),
         }
-        workspace = {"X-Workspace-Id": "a" * 32}
-        other_workspace = {"X-Workspace-Id": "b" * 32}
+        headers = auth_headers()
+        workspace = {"X-Workspace-Id": "a" * 32, **headers}
+        other_workspace = {"X-Workspace-Id": "b" * 32, **headers}
         client = FakeGroq([
             "SELECT COUNT(*) FROM employees",
             "SELECT d.department_name, COUNT(e.employee_id) AS employee_count FROM departments d "
@@ -253,11 +243,8 @@ class ConversationTests(DatabaseTestCase):
 
             first = new_chat()
             answered = ask(first, "Count employees")
-            self.assertEqual(answered["answer"], "There are 10 employees.")
-            evidence = json.loads(client.answer_requests[0])
-            self.assertEqual(evidence["question"], "Count employees")
-            self.assertEqual(evidence["executed_sql"], "SELECT COUNT(*) FROM employees")
-            self.assertEqual(evidence["rows"], [[10]])
+            self.assertIn("Count: 10", answered["answer"])
+            self.assertEqual(answered["results"]["rows"], [[10]])
             stages = [event["stage"] for event in answered["events"] if event["status"] == "completed"]
             self.assertEqual(stages[-3:], ["execution", "answer", "response"])
             repeated = ask(new_chat(), "Count employees")
@@ -268,7 +255,6 @@ class ConversationTests(DatabaseTestCase):
                 event["metadata"].get("cache_hit") for event in repeated["events"]
             ))
             self.assertEqual(client.call_count, 1)
-            self.assertEqual(len(client.answer_requests), 1)
             self.assertTrue(any(event["metadata"].get("answer_cache_hit") for event in repeated["events"]))
             self.assertTrue(any(event["metadata"].get("question_match") == "exact" for event in repeated["events"]))
 
@@ -289,10 +275,7 @@ class ConversationTests(DatabaseTestCase):
             self.assertGreater(context["used_tokens"], 0)
             self.assertLessEqual(context["used_tokens"], context["max_tokens"])
             self.assertIn("Count employees by department", client.requests[-1][4])
-            self.assertEqual(
-                json.loads(client.answer_requests[-1])["conversation_history"][0]["question"],
-                "Count employees by department",
-            )
+            self.assertIn("Count: 10", follow_up["answer"])
             self.assertEqual(web.get(f"/api/sessions/{second}", headers=other_workspace).status_code, 404)
             self.assertEqual(web.get("/api/sessions", headers=other_workspace).json(), [])
             other_chat = web.post("/api/sessions", headers=other_workspace).json()["session_id"]
@@ -306,7 +289,7 @@ class ConversationTests(DatabaseTestCase):
             other_run = web.get(f"/api/runs/{other_run_id}").json()
             self.assertEqual(other_run["status"], "completed")
             self.assertFalse(any(event["metadata"].get("answer_cache_hit") for event in other_run["events"]))
-            self.assertEqual((client.call_count, len(client.answer_requests)), (4, 3))
+            self.assertEqual(client.call_count, 4)
 
         with TestClient(create_app(settings), headers=workspace) as reopened:
             conversation = reopened.get(f"/api/sessions/{second}").json()

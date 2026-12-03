@@ -1,14 +1,22 @@
 from __future__ import annotations
 
+import hashlib
+import json
+import re
 import sqlite3
+import threading
 import time
+from collections import OrderedDict, deque
 from contextlib import closing
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
 from urllib.parse import quote
 
+from ..agents.contracts import SqlResultsPayload, SqlSourceMetadata, SqlValue
+from ..config.sql_policy import COLLEGE_SQL_POLICY, SqlAccessPolicy
 from .college_seed import seed_student_dataset
+from .pool import get_readonly_pool
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS departments (
@@ -129,8 +137,16 @@ def connect_readonly(path: Path, timeout_seconds: float = 5.0) -> sqlite3.Connec
         timeout=timeout_seconds,
     )
     connection.row_factory = sqlite3.Row
-    connection.execute("PRAGMA query_only = ON")
-    connection.execute(f"PRAGMA busy_timeout = {max(1, int(timeout_seconds * 1000))}")
+    try:
+        connection.execute("PRAGMA query_only = ON")
+        connection.execute("PRAGMA trusted_schema = OFF")
+        connection.execute(f"PRAGMA busy_timeout = {max(1, int(timeout_seconds * 1000))}")
+        if hasattr(sqlite3, "SQLITE_DBCONFIG_DQS_DML") and hasattr(connection, "setconfig"):
+            # Require single quotes for string data so a misspelled identifier is an error.
+            connection.setconfig(sqlite3.SQLITE_DBCONFIG_DQS_DML, False)
+    except sqlite3.Error:
+        connection.close()
+        raise
     return connection
 
 
@@ -138,84 +154,214 @@ def connect_readonly(path: Path, timeout_seconds: float = 5.0) -> sqlite3.Connec
 class SchemaSnapshot:
     full: str
     prompt: str
+    full_prompt: str
+
+
+_SCHEMA_CACHE_LOCK = threading.Lock()
+_SCHEMA_CACHE: OrderedDict[tuple, tuple[float, SchemaSnapshot]] = OrderedDict()
+_SCHEMA_CACHE_MAX = 64
+
+
+def invalidate_schema_cache() -> None:
+    with _SCHEMA_CACHE_LOCK:
+        _SCHEMA_CACHE.clear()
 
 
 def _schema_name(name: str) -> str:
     return name if name.isidentifier() else '"' + name.replace('"', '""') + '"'
 
 
-def schema_cache_identity(path: Path, timeout_seconds: float) -> str:
+def schema_cache_identity(
+    path: Path, timeout_seconds: float, policy: SqlAccessPolicy = COLLEGE_SQL_POLICY,
+) -> str:
     """Identify the configured database and its current catalog without building a schema prompt."""
     with closing(connect_readonly(path, timeout_seconds)) as connection:
+        deadline = time.monotonic() + timeout_seconds
+        connection.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
         definitions = connection.execute("""
             SELECT type, name, sql FROM sqlite_schema WHERE sql IS NOT NULL ORDER BY type, name
         """)
-        return repr((str(path.resolve()), [tuple(row) for row in definitions]))
+        catalog = repr((str(path.resolve()), policy, [tuple(row) for row in definitions]))
+        return hashlib.sha256(catalog.encode()).hexdigest()
 
 
-def read_schema(path: Path) -> SchemaSnapshot:
-    connection = connect_readonly(path)
-    try:
-        tables = connection.execute(
-            """
-            SELECT name FROM sqlite_master
-            WHERE type = 'table' AND name NOT LIKE 'sqlite_%'
-            ORDER BY name
-            """
-        ).fetchall()
-        if not tables:
-            raise RuntimeError(f"No application tables found in database: {path}")
+def approved_tables(connection: sqlite3.Connection, policy: SqlAccessPolicy) -> dict[str, frozenset[str]]:
+    """Apply the explicit grants to ordinary tables in the primary database."""
+    if sqlite3.sqlite_version_info < (3, 37, 0):
+        raise RuntimeError("The SQL Agent requires SQLite 3.37 or later to identify approved tables.")
+    grants = policy.as_mapping()
+    return {
+        row["name"].lower(): grants[row["name"].lower()]
+        for row in connection.execute("PRAGMA main.table_list")
+        if row["type"] == "table" and row["name"].lower() in grants
+    }
 
-        descriptions: list[str] = []
-        prompt_lines = ["PK = primary key, NN = not null, FK = foreign key."]
-        for table_row in tables:
-            table_name = str(table_row["name"])
-            escaped_name = table_name.replace('"', '""')
-            columns = connection.execute(f'PRAGMA table_info("{escaped_name}")').fetchall()
-            foreign_keys = connection.execute(
-                f'PRAGMA foreign_key_list("{escaped_name}")'
-            ).fetchall()
-            column_lines = [
-                f"  - {column['name']} {column['type'] or 'UNDECLARED TYPE'}"
-                + (" PRIMARY KEY" if column["pk"] else "")
-                + (" NOT NULL" if column["notnull"] else "")
-                for column in columns
+
+def _schema_terms(text: str) -> set[str]:
+    return {word.removesuffix("s") for word in re.findall(r"[^\W_]+", text.lower())}
+
+
+def _relevant_tables(
+    question: str, columns: dict[str, list[sqlite3.Row]], relations: dict[str, list[sqlite3.Row]],
+) -> set[str]:
+    terms = _schema_terms(question)
+    if terms & {"staff", "headcount"}:
+        terms.add("employee")
+    table_terms = set().union(*(_schema_terms(name) for name in columns))
+    column_terms = terms - table_terms - {"id", "name", "code"}
+    selected = {
+        table for table, names in columns.items()
+        if terms & _schema_terms(table) or any(column_terms & _schema_terms(row["name"]) for row in names)
+    }
+    if not selected:
+        return set(columns)
+
+    neighbors: dict[str, set[str]] = {table: set() for table in columns}
+    for table, links in relations.items():
+        for link in links:
+            target = link["table"].lower()
+            neighbors[table].add(target)
+            neighbors[target].add(table)
+    # A selected association table may need its referenced tables for names and filters.
+    for table in tuple(selected):
+        targets = {link["table"].lower() for link in relations[table]}
+        if len(targets) > 1:
+            selected.update(targets)
+
+    # Include bridge tables that make joins between selected tables possible.
+    connected = set(selected)
+    for start in sorted(selected):
+        paths = deque([(start,)])
+        visited = {start}
+        while paths:
+            path = paths.popleft()
+            if path[-1] in selected:
+                connected.update(path)
+            for neighbor in sorted(neighbors[path[-1]] - visited):
+                paths.append((*path, neighbor))
+                visited.add(neighbor)
+    return connected
+
+
+def read_schema(
+    path: Path, *, policy: SqlAccessPolicy = COLLEGE_SQL_POLICY, question: str = "", timeout_seconds: float = 5,
+    cache_ttl_seconds: float = 300.0,
+) -> SchemaSnapshot:
+    resolved = path.resolve()
+    cache_key: tuple | None = None
+    if cache_ttl_seconds > 0:
+        try:
+            stat = resolved.stat()
+            terms_key = tuple(sorted(_schema_terms(question)))
+            cache_key = (str(resolved), policy, terms_key, stat.st_mtime_ns, stat.st_size)
+            now = time.monotonic()
+            with _SCHEMA_CACHE_LOCK:
+                cached = _SCHEMA_CACHE.get(cache_key)
+                if cached is not None and cached[0] > now:
+                    _SCHEMA_CACHE.move_to_end(cache_key)
+                    return cached[1]
+        except OSError:
+            cache_key = None
+    with closing(connect_readonly(path, timeout_seconds)) as connection:
+        deadline = time.monotonic() + timeout_seconds
+        connection.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
+        grants = approved_tables(connection, policy)
+        columns: dict[str, list[sqlite3.Row]] = {}
+        for table, allowed in sorted(grants.items()):
+            rows = [
+                row for row in connection.execute("SELECT * FROM pragma_table_info(?, 'main')", (table,))
+                if row["name"].lower() in allowed
             ]
-            relation_lines = [
-                f"  - {item['from']} references {item['table']}.{item['to']}"
-                for item in foreign_keys
+            if rows:
+                columns[table] = rows
+        if not columns:
+            raise RuntimeError("The database has no tables with approved columns.")
+        identifiers = {table: {row["name"].lower() for row in rows} for table, rows in columns.items()}
+        relations = {
+            table: [
+                row for row in connection.execute("SELECT * FROM pragma_foreign_key_list(?, 'main')", (table,))
+                if row["from"].lower() in identifiers[table]
+                and row["to"] and row["to"].lower() in identifiers.get(row["table"].lower(), ())
             ]
-            descriptions.append(
-                f"Table {table_name}:\n"
-                + "\n".join(column_lines)
-                + ("\nRelationships:\n" + "\n".join(relation_lines) if relation_lines else "")
-            )
-            compact_columns = [
+            for table in columns
+        }
+
+    def render_prompt(selected: set[str]) -> str:
+        lines = ["PK = primary key, NN = not null, FK = foreign key."]
+        for table, rows in columns.items():
+            if table not in selected:
+                continue
+            name = _schema_name(table)
+            compact = [
                 " ".join(filter(None, (
-                    _schema_name(column["name"]), column["type"] or "?",
-                    "PK" if column["pk"] else "", "NN" if column["notnull"] else "",
+                    _schema_name(row["name"]), row["type"] or "?",
+                    "PK" if row["pk"] else "", "NN" if row["notnull"] else "",
                 )))
-                for column in columns
+                for row in rows
             ]
-            name = _schema_name(table_name)
-            prompt_lines.append(f"{name}({', '.join(compact_columns)})")
-            for relation in foreign_keys:
-                target = _schema_name(relation["table"])
-                target_column = f".{_schema_name(relation['to'])}" if relation["to"] else " PK"
-                prompt_lines.append(f"FK {name}.{_schema_name(relation['from'])} -> {target}{target_column}")
-        return SchemaSnapshot("\n\n".join(descriptions), "\n".join(prompt_lines))
-    finally:
-        connection.close()
+            lines.append(f"{name}({', '.join(compact)})")
+            for link in relations[table]:
+                if link["table"].lower() in selected:
+                    target = _schema_name(link["table"])
+                    lines.append(f"FK {name}.{_schema_name(link['from'])} -> {target}.{_schema_name(link['to'])}")
+        return "\n".join(lines)
+
+    descriptions = []
+    for table, rows in columns.items():
+        lines = [
+            f"  - {row['name']} {row['type'] or 'UNDECLARED TYPE'}"
+            + (" PRIMARY KEY" if row["pk"] else "")
+            + (" NOT NULL" if row["notnull"] else "")
+            for row in rows
+        ]
+        if relations[table]:
+            lines += ["Relationships:", *(
+                f"  - {link['from']} references {link['table']}.{link['to']}" for link in relations[table]
+            )]
+        descriptions.append(f"Table {table}:\n" + "\n".join(lines))
+    snapshot = SchemaSnapshot(
+        "\n\n".join(descriptions), render_prompt(_relevant_tables(question, columns, relations)),
+        render_prompt(set(columns)),
+    )
+    if cache_key is not None and cache_ttl_seconds > 0:
+        with _SCHEMA_CACHE_LOCK:
+            _SCHEMA_CACHE[cache_key] = (time.monotonic() + cache_ttl_seconds, snapshot)
+            _SCHEMA_CACHE.move_to_end(cache_key)
+            while len(_SCHEMA_CACHE) > _SCHEMA_CACHE_MAX:
+                _SCHEMA_CACHE.popitem(last=False)
+    return snapshot
 
 
-def get_schema(path: Path) -> str:
-    return read_schema(path).full
+def get_schema(path: Path, *, policy: SqlAccessPolicy = COLLEGE_SQL_POLICY) -> str:
+    return read_schema(path, policy=policy).full
 
 
-def json_safe(value: Any) -> Any:
+def get_database_freshness(path: Path, timeout_seconds: float = 5.0) -> dict[str, object]:
+    """Return live schema version and file modification timestamp for freshness checks."""
+    resolved = path.resolve()
+    stat = resolved.stat()
+    with closing(connect_readonly(resolved, timeout_seconds)) as connection:
+        schema_version = connection.execute("PRAGMA schema_version").fetchone()[0]
+    return {
+        "database": resolved.stem,
+        "schema_version": int(schema_version),
+        "modified_at": datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc).isoformat(),
+    }
+
+
+def json_safe(value: SqlValue | bytes) -> SqlValue:
     if isinstance(value, bytes):
         return value.hex()
     return value
+
+
+@dataclass(frozen=True)
+class SqlExecution:
+    results: SqlResultsPayload
+    source: SqlSourceMetadata
+
+
+MAX_RESULT_BYTES = 1_048_576
 
 
 def execute_read_only(
@@ -223,28 +369,51 @@ def execute_read_only(
     sql: str,
     query_timeout_seconds: float,
     max_result_rows: int,
-) -> dict[str, Any]:
-    """Validate and execute a query through a strictly read-only connection."""
-    from ..validation.sql_safety import apply_read_only_authorizer, validate_read_only_sql
+    *,
+    policy: SqlAccessPolicy = COLLEGE_SQL_POLICY,
+) -> SqlResultsPayload:
+    """Compatibility entry point for callers that only need the result rows."""
+    return execute_select(database_path, sql, query_timeout_seconds, max_result_rows, policy=policy).results
 
-    validate_read_only_sql(sql, database_path, query_timeout_seconds)
-    connection = connect_readonly(database_path, query_timeout_seconds)
+
+def execute_select(
+    database_path: Path, sql: str, query_timeout_seconds: float, max_result_rows: int,
+    *, policy: SqlAccessPolicy = COLLEGE_SQL_POLICY,
+) -> SqlExecution:
+    """Prepare and execute the same bound query under the same SQLite authorizer."""
+    from ..validation.sql_safety import validate_read_only_sql
+
+    if query_timeout_seconds <= 0 or max_result_rows < 1:
+        raise ValueError("SQL timeout and result row limits must be positive.")
     deadline = time.monotonic() + query_timeout_seconds
-    try:
+    with get_readonly_pool(database_path).acquire(query_timeout_seconds) as connection:
+        if hasattr(connection, "setlimit"):
+            connection.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, MAX_RESULT_BYTES)
         connection.set_progress_handler(
             lambda: int(time.monotonic() >= deadline),
             1000,
         )
-        apply_read_only_authorizer(connection)
-        cursor = connection.execute(sql)
+        query = validate_read_only_sql(sql, database_path, policy=policy, connection=connection)
+        cursor = connection.execute(query.statement, query.parameters)
         columns = [description[0] for description in (cursor.description or [])]
-        rows: list[list[Any]] = []
+        rows: list[list[SqlValue]] = []
         truncated = False
-        for row in cursor.fetchmany(max_result_rows + 1):
-            if len(rows) == max_result_rows:
+        remaining = MAX_RESULT_BYTES
+        for row in cursor:
+            if time.monotonic() >= deadline:
+                raise TimeoutError("SQLite query timed out.")
+            values = [json_safe(value) for value in row]
+            remaining -= len(json.dumps(values, ensure_ascii=False).encode("utf-8")) + 1
+            if len(rows) == max_result_rows or remaining < 0:
                 truncated = True
                 break
-            rows.append([json_safe(value) for value in row])
-        return {"columns": columns, "rows": rows, "truncated": truncated}
-    finally:
-        connection.close()
+            rows.append(values)
+        if time.monotonic() >= deadline:
+            raise TimeoutError("SQLite query timed out.")
+        return SqlExecution(
+            results={"columns": columns, "rows": rows, "truncated": truncated},
+            source=SqlSourceMetadata(
+                database=database_path.stem, dialect="sqlite", executed_at=datetime.now(timezone.utc).isoformat(),
+                tables=query.tables, bound_parameter_count=len(query.parameters),
+            ),
+        )

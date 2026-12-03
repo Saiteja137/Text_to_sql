@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import json
 import re
+import sqlite3
 import time
 from collections.abc import Callable, Iterable
 from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
+from ..storage.conversations import save_conversation_summary
 from ..storage.memory import MemoryTurn, recent_turns, saved_turns
 from ..storage.query_cache import normalize_question
 from ..validation.prompt_safety import is_suspicious
@@ -37,6 +40,7 @@ class MemoryContext:
     repeated_question: bool
     recent_seconds: float = 0
     retrieval_seconds: float = 0
+    summary: str = ""
 
 
 def needs_conversation_context(question: str) -> bool:
@@ -87,7 +91,7 @@ def match_cached_question(question: str, candidates: Iterable[str]) -> tuple[str
 def retrieve_memory(
     path: Path, workspace_id: str, session_id: str, run_id: str, question: str,
     *, max_tokens: int, count_tokens: Callable[[str], int], cached_question: str = "",
-    semantic: SemanticRetriever | None = None,
+    semantic: SemanticRetriever | None = None, retention_seconds: int = 0,
 ) -> MemoryContext:
     started = time.perf_counter()
     key = normalize_question(question)
@@ -96,10 +100,10 @@ def retrieve_memory(
     trigrams = _trigrams(terms)
     needs_anchor = needs_conversation_context(question)
     repeated = False
-    with closing(recent_turns(path, workspace_id, session_id, run_id)) as recent:
+    with closing(recent_turns(path, workspace_id, session_id, run_id, retention_seconds=retention_seconds)) as recent:
         recent_candidates = [turn for turn in recent if _safe_turn(turn)]
     recent_loaded = time.perf_counter()
-    saved = [turn for turn in saved_turns(path, workspace_id, run_id) if _safe_turn(turn)]
+    saved = [turn for turn in saved_turns(path, workspace_id, run_id, retention_seconds=retention_seconds) if _safe_turn(turn)]
     semantic_scores = {
         item.question: item.score for item in semantic.rank(
             question, [turn.question for turn in [*recent_candidates, *saved]],
@@ -151,12 +155,39 @@ def retrieve_memory(
                 previous_sql.add(sql)
             if len(distinct) == MAX_EXAMPLES:
                 break
-    examples = _fit_memory(distinct, max_tokens - count_tokens(history), count_tokens)
-    mode = ("semantic_hybrid" if semantic else "lexical") if history or examples else "match" if repeated else "none"
+    summary = ""
+    if len(recent_candidates) > len(selected):
+        included = {normalize_question(item["question"]) for item in selected}
+        older = [turn for turn in recent_candidates if normalize_question(turn.question) not in included]
+        candidate_summary = summarize_turns(older)
+        if candidate_summary and count_tokens(history) + count_tokens(candidate_summary) <= max_tokens:
+            summary = candidate_summary
+            try:
+                save_conversation_summary(path, workspace_id, session_id, summary, len(older))
+            except sqlite3.Error:
+                pass
+    examples = _fit_memory(distinct, max_tokens - count_tokens(history) - count_tokens(summary), count_tokens)
+    mode = ("semantic_hybrid" if semantic else "lexical") if history or examples or summary else "match" if repeated else "none"
     return MemoryContext(
         history, examples, mode, repeated, recent_seconds,
         (ranked_at - recent_loaded) + (time.perf_counter() - history_finished),
+        summary=summary,
     )
+
+
+def summarize_turns(turns: Iterable[MemoryTurn], *, max_chars: int = 600) -> str:
+    """Summarize earlier session turns for reference resolution without treating old results as live data."""
+    items = []
+    for turn in turns:
+        if not _safe_turn(turn):
+            continue
+        source = "SQL" if turn.sql else "documents"
+        items.append(f"- {turn.question} (via {source})")
+    if not items:
+        return ""
+    header = "Earlier conversation topics (historical reference only; re-query live sources for current data):\n"
+    text = header + "\n".join(items[:8])
+    return text[:max_chars]
 
 
 def _sql_excerpt(sql: str | None) -> str | None:
@@ -164,7 +195,11 @@ def _sql_excerpt(sql: str | None) -> str | None:
 
 
 def _safe_turn(turn: MemoryTurn) -> bool:
-    return not is_suspicious(turn.question) and not (turn.sql and is_suspicious(turn.sql))
+    return (
+        not is_suspicious(turn.question)
+        and not (turn.sql and is_suspicious(turn.sql))
+        and not (turn.answer_summary and is_suspicious(turn.answer_summary))
+    )
 
 
 def _fit_memory(
@@ -177,12 +212,13 @@ def _fit_memory(
     for turn in turns:
         normalized = normalize_question(turn.question)
         sql = _sql_excerpt(turn.sql)
-        if normalized in seen_questions or sql in seen_sql:
+        if normalized in seen_questions or (sql is not None and sql in seen_sql):
             continue
-        entry = json.dumps({
-            "question": turn.question,
-            "sql": sql,
-        }, ensure_ascii=False, separators=(",", ":"))
+        payload: dict[str, Any] = {"question": turn.question, "sql": sql}
+        if sql is None and turn.answer_summary:
+            payload["answer_summary"] = turn.answer_summary
+            payload["reference_only"] = True
+        entry = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
         candidate = [entry, *entries] if oldest_first else [*entries, entry]
         if count_tokens("[" + ",".join(candidate) + "]") > budget:
             if oldest_first and entries:
